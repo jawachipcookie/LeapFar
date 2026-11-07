@@ -1,6 +1,6 @@
 r"""
-LeapFar — Voice & Text to SuperLeap CRM + Google Sheets Daemon (`automate_crm.py`)
-----------------------------------------------------------------------------------
+LeapFar — Voice & Text to SuperLeap CRM + 24/7 Lead Sniper Daemon (`automate_crm.py`)
+-------------------------------------------------------------------------------------
 Run via:
     .\.venv\Scripts\python automate_crm.py
 or double-click `start_bot.bat`.
@@ -8,6 +8,7 @@ or double-click `start_bot.bat`.
 
 import os
 import json
+import random
 import asyncio
 import logging
 from datetime import datetime
@@ -19,6 +20,7 @@ from google.genai import types
 from playwright.async_api import async_playwright
 from telegram import Update
 from telegram.ext import (
+    Application,
     ApplicationBuilder,
     CommandHandler,
     MessageHandler,
@@ -27,6 +29,8 @@ from telegram.ext import (
 )
 
 import config
+import state_db
+import lead_sniper
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -34,8 +38,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("LeapFar")
 
-# Runtime toggleable dry-run flag (initialized from .env / config.py)
+# Runtime toggleable switches (initialized from .env / config.py)
 RUNTIME_DRY_RUN = config.DRY_RUN
+RUNTIME_SNIPER_AUTO_CLAIM = config.SNIPER_AUTO_CLAIM
+LAST_ACTIVE_CHAT_ID: Optional[int] = config.ALLOWED_USER_ID if config.ALLOWED_USER_ID != 0 else None
 
 
 # ============================================================================
@@ -360,32 +366,109 @@ def push_to_sheets(lead_meta: dict, outcome: CallOutcome) -> dict:
 
 
 # ============================================================================
-# 5. TELEGRAM BOT HANDLERS
+# 5. 24/7 HOURLY SNIPER BACKGROUND TASK (WITH HUMAN JITTER)
+# ============================================================================
+async def hourly_sniper_loop(app: Application):
+    """
+    Runs 24/7 in the background.
+    Every `SNIPER_INTERVAL_MINUTES` (+/- 15% random human jitter so SuperLeap never detects
+    a fixed cron signature), it scans the Reactivated filter, checks TAT rules, claims
+    out-of-TAT leads (if `RUNTIME_SNIPER_AUTO_CLAIM=True`), and alerts you if anyone captures
+    your leads or you capture theirs!
+    """
+    await asyncio.sleep(5)
+    logger.info(
+        f"🕵️ 24/7 Reactivated Lead Sniper loop started (Base interval: {config.SNIPER_INTERVAL_MINUTES}m, "
+        f"Auto-Claim: {RUNTIME_SNIPER_AUTO_CLAIM}, Owner: '{config.CRM_OWNER_NAME}')"
+    )
+
+    while True:
+        # Calculate next sleep with +/- 15% human jitter
+        base_sec = max(60, config.SNIPER_INTERVAL_MINUTES * 60)
+        jitter_sec = random.uniform(-0.15 * base_sec, 0.15 * base_sec)
+        wait_seconds = int(base_sec + jitter_sec)
+
+        try:
+            summary = await lead_sniper.run_reactivated_sniper_sweep(
+                auto_claim=RUNTIME_SNIPER_AUTO_CLAIM
+            )
+            logger.info(
+                f"Hourly sweep finished: scanned={summary['scanned_count']}, "
+                f"captured={len(summary['captured_leads'])}, "
+                f"stolen={len(summary['stolen_alerts'])}, "
+                f"eligible={len(summary['eligible_to_claim'])}"
+            )
+
+            target_chat = LAST_ACTIVE_CHAT_ID or (
+                config.ALLOWED_USER_ID if config.ALLOWED_USER_ID != 0 else None
+            )
+            if target_chat and summary["notifications"]:
+                for note in summary["notifications"]:
+                    try:
+                        await app.bot.send_message(
+                            chat_id=target_chat,
+                            text=note,
+                            parse_mode="Markdown",
+                            disable_web_page_preview=True,
+                        )
+                    except Exception as send_err:
+                        logger.warning(f"Failed to send sniper Telegram alert: {send_err}")
+
+        except Exception as e:
+            logger.warning(f"Hourly sniper sweep skipped/warning: {e}")
+
+        logger.info(f"Next Reactivated Lead sweep in {wait_seconds / 60:.1f} minutes (jittered)...")
+        await asyncio.sleep(wait_seconds)
+
+
+async def post_init_hook(app: Application):
+    state_db.init_db()
+    if config.SNIPER_ENABLED:
+        asyncio.create_task(hourly_sniper_loop(app))
+
+
+# ============================================================================
+# 6. TELEGRAM BOT HANDLERS
 # ============================================================================
 def is_authorized(update: Update) -> bool:
+    global LAST_ACTIVE_CHAT_ID
     user_id = update.effective_user.id if update.effective_user else 0
     if config.ALLOWED_USER_ID == 0:
-        logger.info(f"Incoming message from Telegram User ID: {user_id} (ALLOWED_USER_ID=0 allows all for initial setup)")
+        LAST_ACTIVE_CHAT_ID = user_id
+        logger.info(
+            f"Incoming message from Telegram User ID: {user_id} (ALLOWED_USER_ID=0 allows all for initial setup)"
+        )
         return True
-    return user_id == config.ALLOWED_USER_ID
+    if user_id == config.ALLOWED_USER_ID:
+        LAST_ACTIVE_CHAT_ID = user_id
+        return True
+    return False
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global LAST_ACTIVE_CHAT_ID
     user_id = update.effective_user.id
+    LAST_ACTIVE_CHAT_ID = user_id
     dry_status = "ON (Fills form, pauses before Save)" if RUNTIME_DRY_RUN else "OFF (Auto-submits form)"
+    sniper_status = (
+        f"🔥 AUTO-CLAIM (Changes owner to `{config.CRM_OWNER_NAME}`)"
+        if RUNTIME_SNIPER_AUTO_CLAIM
+        else "👀 WATCH-ONLY (Alerts you on out-of-TAT & stolen leads)"
+    )
     msg = (
-        f"🚀 **LeapFar Sales Automation Bot**\n\n"
+        f"🚀 **LeapFar 24/7 Sales & Lead Sniper Bot**\n\n"
         f"• **Your Telegram User ID:** `{user_id}`\n"
-        f"• **Automation Mode:** `{config.AUTOMATION_MODE.upper()}`\n"
-        f"• **Safety Dry-Run:** `{dry_status}`\n\n"
+        f"• **CRM Owner Identity:** `{config.CRM_OWNER_NAME or 'Not set'}`\n"
+        f"• **Form Mode:** `{config.AUTOMATION_MODE.upper()}` (`DRY_RUN`: {dry_status})\n"
+        f"• **Hourly Sniper:** {sniper_status}\n\n"
         f"**How to use:**\n"
-        f"🎙️ Send a **Voice Note** (or **Text Message**) right after a call describing:\n"
-        f"  — What the outcome/disposition was\n"
-        f"  — Any follow-up date/time\n"
-        f"  — Whether a VC was booked & context for your sheets\n\n"
+        f"🎙️ Send a **Voice Note** or **Text Message** after any call to auto-fill SuperLeap & update your Personal + Master Sheets.\n\n"
         f"**Commands:**\n"
-        f"• `/status` — Check Chrome & active SuperLeap lead\n"
-        f"• `/dryrun` — Toggle Dry-Run safety switch ON/OFF\n"
+        f"• `/scan` — Run an immediate Reactivated Leads TAT sweep now\n"
+        f"• `/sniper` — Toggle Auto-Claim vs Watch-Only mode\n"
+        f"• `/myleads` — View tracked leads, captured count & stolen alerts\n"
+        f"• `/status` — Check Chrome connection & active SuperLeap tab\n"
+        f"• `/dryrun` — Toggle form-fill Dry-Run safety switch\n"
         f"• `/id` — Show your Telegram numeric ID for `.env`"
     )
     await update.message.reply_text(msg, parse_mode="Markdown")
@@ -405,8 +488,81 @@ async def cmd_dryrun(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
         return
     RUNTIME_DRY_RUN = not RUNTIME_DRY_RUN
-    state = "🟢 ON (Fills SuperLeap form WITHOUT clicking Save)" if RUNTIME_DRY_RUN else "🔥 OFF (Will automatically click Save)"
-    await update.message.reply_text(f"Safety Switch `DRY_RUN` is now: **{state}**", parse_mode="Markdown")
+    state = (
+        "🟢 ON (Fills SuperLeap form WITHOUT clicking Save)"
+        if RUNTIME_DRY_RUN
+        else "🔥 OFF (Will automatically click Save)"
+    )
+    await update.message.reply_text(
+        f"Safety Switch `DRY_RUN` is now: **{state}**", parse_mode="Markdown"
+    )
+
+
+async def cmd_sniper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global RUNTIME_SNIPER_AUTO_CLAIM
+    if not is_authorized(update):
+        return
+    RUNTIME_SNIPER_AUTO_CLAIM = not RUNTIME_SNIPER_AUTO_CLAIM
+    state = (
+        f"🔥 **AUTO-CLAIM ON** — Out-of-TAT reactivated leads (DNP > 24h, Follow-up > 7d) "
+        f"will automatically have their owner changed to `{config.CRM_OWNER_NAME}`!"
+        if RUNTIME_SNIPER_AUTO_CLAIM
+        else "👀 **WATCH-ONLY ON** — Will notify you when leads are out of TAT or if someone captures yours, without changing ownership automatically."
+    )
+    await update.message.reply_text(state, parse_mode="Markdown")
+
+
+async def cmd_scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    msg = await update.message.reply_text(
+        f"🕵️ Scanning SuperLeap `{config.REACTIVATED_FILTER_NAME}` filter & checking TAT rules..."
+    )
+    try:
+        summary = await lead_sniper.run_reactivated_sniper_sweep(
+            auto_claim=RUNTIME_SNIPER_AUTO_CLAIM
+        )
+        header = (
+            f"✅ **Reactivated Leads TAT Sweep Complete**\n"
+            f"• **Total Visible in Filter:** `{summary['scanned_count']}`\n"
+            f"• **Auto-Captured by You:** `{len(summary['captured_leads'])}`\n"
+            f"• **Out-of-TAT (Ready to Claim):** `{len(summary['eligible_to_claim'])}`\n"
+            f"• **Stolen From You Alerts:** `{len(summary['stolen_alerts'])}`\n"
+            f"• **Your Own Reactivated Leads:** `{len(summary['my_reactivated_leads'])}`\n"
+            f"• **Protected Pipeline (Untouched):** `{summary['skipped_protected']}`\n"
+            f"• **Still Within TAT (Skipped):** `{summary['skipped_within_tat']}`"
+        )
+        await msg.edit_text(header, parse_mode="Markdown")
+
+        for note in summary["notifications"][:10]:
+            await update.message.reply_text(
+                note, parse_mode="Markdown", disable_web_page_preview=True
+            )
+    except Exception as e:
+        await msg.edit_text(f"❌ Sweep failed: `{e}`", parse_mode="Markdown")
+
+
+async def cmd_myleads(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    stats = state_db.get_stats_summary()
+    events_lines = []
+    for ev in stats["recent_events"]:
+        icon = "🚨" if ev["event_type"] == "STOLEN_FROM_ME" else "🎯"
+        events_lines.append(
+            f"{icon} **{ev['lead_name']}**: `{ev['from_owner']}` ➔ `{ev['to_owner']}` ({ev['disposition_tag']})"
+        )
+    events_block = "\n".join(events_lines) if events_lines else "_No ownership transfers logged yet._"
+
+    text = (
+        f"📊 **Lead Watchdog Database (`{config.STATE_DB_PATH}`)**\n"
+        f"• **Total Leads Remembered:** `{stats['total_tracked']}`\n"
+        f"• **Your Protected Leads:** `{stats['my_leads']}`\n"
+        f"• **Total Captured By You:** `{stats['captured_count']}`\n"
+        f"• **Total Stolen From You:** `{stats['stolen_count']}`\n\n"
+        f"**Recent Ownership Events:**\n{events_block}"
+    )
+    await update.message.reply_text(text, parse_mode="Markdown")
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -421,13 +577,14 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"• **SuperLeap Tab:** Active\n"
                 f"• **Current Lead:** `{info['lead_name']}`\n"
                 f"• **Lead URL:** {info['lead_url']}\n"
-                f"• **Dry-Run Mode:** `{'ON' if RUNTIME_DRY_RUN else 'OFF'}`",
+                f"• **Dry-Run Mode:** `{'ON' if RUNTIME_DRY_RUN else 'OFF'}`\n"
+                f"• **Hourly Sniper:** `{'AUTO-CLAIM' if RUNTIME_SNIPER_AUTO_CLAIM else 'WATCH-ONLY'}`",
                 parse_mode="Markdown",
             )
         else:
             await status_msg.edit_text(
                 f"⚠️ **Chrome Connected**, but no open tab matching `{config.SUPERLEAP_URL_MATCH}` was found.\n"
-                f"Open a lead in SuperLeap inside the debug Chrome window.",
+                f"Open SuperLeap inside the debug Chrome window.",
                 parse_mode="Markdown",
             )
     except Exception as e:
@@ -439,11 +596,14 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def process_outcome_pipeline(update: Update, status_msg, outcome: CallOutcome):
-    """Runs Step B (SuperLeap CDP) and Step C (Google Sheets Webhook) after Gemini extraction."""
-    # Step B: Automate SuperLeap & Scrape Lead Info
+    """Runs Step B (SuperLeap CDP), records lead as yours in SQLite, and runs Step C (Google Sheets)."""
     try:
         lead_meta = await update_superleap_and_scrape_lead(outcome, dry_run=RUNTIME_DRY_RUN)
-        crm_status = "🟡 Filled on screen (DRY_RUN=True, press Save)" if RUNTIME_DRY_RUN else "✅ Saved in SuperLeap"
+        crm_status = (
+            "🟡 Filled on screen (DRY_RUN=True, press Save)"
+            if RUNTIME_DRY_RUN
+            else "✅ Saved in SuperLeap"
+        )
     except Exception as crm_err:
         logger.warning(f"SuperLeap browser step failed: {crm_err}")
         lead_meta = {
@@ -452,6 +612,17 @@ async def process_outcome_pipeline(update: Update, status_msg, outcome: CallOutc
             "lead_url": "",
         }
         crm_status = f"⚠️ Skipped ({crm_err})"
+
+    # Permanently register this lead in SQLite as YOUR lead so we detect if anyone steals it later
+    try:
+        state_db.record_my_active_lead(
+            lead_name=lead_meta.get("lead_name", ""),
+            lead_url=lead_meta.get("lead_url", ""),
+            lead_phone=lead_meta.get("lead_phone", ""),
+            disposition=outcome.disposition,
+        )
+    except Exception as db_err:
+        logger.warning(f"State DB record warning: {db_err}")
 
     # Step C: Push to Personal Sheet & Conditional Team Master Sheet
     sheet_status = "✅ Logged to Personal Sheet"
@@ -485,7 +656,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔ Unauthorized user ID. Send `/id` to check your ID.")
         return
 
-    status_msg = await update.message.reply_text("🎙️ Downloading & parsing voice note with Gemini...")
+    status_msg = await update.message.reply_text(
+        "🎙️ Downloading & parsing voice note with Gemini..."
+    )
     voice_obj = update.message.voice or update.message.audio
     voice_file = await voice_obj.get_file()
     ogg_path = f"temp_voice_{update.message.message_id}.ogg"
@@ -526,9 +699,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ============================================================================
-# 6. MAIN ENTRYPOINT
+# 7. MAIN ENTRYPOINT
 # ============================================================================
 def main():
+    state_db.init_db()
+
     if not config.TELEGRAM_BOT_TOKEN or "YOUR_TELEGRAM" in config.TELEGRAM_BOT_TOKEN:
         print("=" * 72)
         print("⚠️  TELEGRAM_BOT_TOKEN is not set in `.env` yet!")
@@ -538,21 +713,31 @@ def main():
         print("=" * 72)
         return
 
-    app = ApplicationBuilder().token(config.TELEGRAM_BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(config.TELEGRAM_BOT_TOKEN)
+        .post_init(post_init_hook)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("dryrun", cmd_dryrun))
+    app.add_handler(CommandHandler("sniper", cmd_sniper))
+    app.add_handler(CommandHandler("scan", cmd_scan))
+    app.add_handler(CommandHandler("myleads", cmd_myleads))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
     logger.info("============================================================")
-    logger.info("🚀 LeapFar Bot is LIVE and listening for Voice & Text notes!")
+    logger.info("🚀 LeapFar 24/7 Bot + Reactivated Lead Sniper is LIVE!")
     logger.info(f"   • Chrome CDP URL  : {config.CDP_URL}")
+    logger.info(f"   • CRM Owner Name  : {config.CRM_OWNER_NAME}")
     logger.info(f"   • Automation Mode : {config.AUTOMATION_MODE.upper()}")
     logger.info(f"   • Safety DRY_RUN  : {RUNTIME_DRY_RUN}")
+    logger.info(f"   • Hourly Sniper   : {'ENABLED' if config.SNIPER_ENABLED else 'DISABLED'} (Auto-Claim={RUNTIME_SNIPER_AUTO_CLAIM})")
     logger.info("============================================================")
     app.run_polling()
 

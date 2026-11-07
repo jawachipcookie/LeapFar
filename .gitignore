@@ -6,3 +6,8 @@ temp_voice_*.ogg
 temp_audio_*
 captured_superleap_*.json
 ChromeSuperleapProfile/
+*.db
+*.sqlite
+*.sqlite3
+
+

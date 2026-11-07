@@ -25,6 +25,15 @@ AUTOMATION_MODE = os.getenv("AUTOMATION_MODE", "dom").strip().lower()
 # Safety switch: if True, fills the SuperLeap form on screen but does NOT click Save
 DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() in ("true", "1", "yes")
 
+# 24/7 Hourly Reactivated Lead Sniper settings
+CRM_OWNER_NAME = os.getenv("CRM_OWNER_NAME", "").strip()
+SNIPER_ENABLED = os.getenv("SNIPER_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+SNIPER_INTERVAL_MINUTES = int(os.getenv("SNIPER_INTERVAL_MINUTES", "60").strip() or "60")
+SNIPER_AUTO_CLAIM = os.getenv("SNIPER_AUTO_CLAIM", "false").strip().lower() in ("true", "1", "yes")
+REACTIVATED_FILTER_NAME = os.getenv("REACTIVATED_FILTER_NAME", "Reactivated").strip()
+REACTIVATED_FILTER_URL = os.getenv("REACTIVATED_FILTER_URL", "").strip()
+STATE_DB_PATH = os.getenv("STATE_DB_PATH", "leapfar_state.db").strip()
+
 
 # ============================================================================
 # 2. SUPERLEAP CUSTOMIZATION (Update these after running `recon_superleap.py`)
@@ -83,3 +92,99 @@ SUPERLEAP_FETCH_CONFIG = {
         "follow_up_date": "follow_up_at",
     },
 }
+
+
+# ============================================================================
+# 3. 24/7 REACTIVATED LEAD SNIPER & TAT RULES
+# ============================================================================
+
+# Tags/Stages that mean someone has ALREADY pipelined the lead -> NEVER TOUCH!
+PROTECTED_PIPELINE_TAGS = [
+    "pipelined",
+    "pipeline",
+    "vc scheduled",
+    "vc booked",
+    "vc done",
+    "vc completed",
+    "demo scheduled",
+    "demo done",
+    "payment link",
+    "registration paid",
+    "enrolled",
+    "converted",
+    "closed won",
+    "hot lead",
+]
+
+# DNP (Did Not Pick) tags -> TAT is 24 hours
+DNP_TAGS = [
+    "dnp",
+    "did not pick",
+    "rnr",
+    "ring no response",
+    "switch off",
+    "switched off",
+    "not reachable",
+    "unreachable",
+    "busy",
+    "cut the call",
+    "disconnected",
+    "no answer",
+    "nc",
+    "not connected",
+]
+DNP_TAT_HOURS = 24.0
+
+# Follow-Up / Callback tags -> TAT is 7 days (168 hours)
+FOLLOWUP_TAGS = [
+    "follow up",
+    "follow-up",
+    "followup",
+    "callback",
+    "call back",
+    "connected - interested",
+    "interested",
+    "call later",
+    "needs time",
+    "discussing with parents",
+]
+FOLLOWUP_TAT_HOURS = 7 * 24.0  # 168 hours
+
+# Negative labels -> Ignored on normal lists, BUT if the lead is inside the
+# "Reactivated" filter, it means the lead came back to life!
+# If the previous owner hasn't touched it since reactivation (or within REACTIVATED_NEGATIVE_TAT_HOURS), claim it.
+NEGATIVE_TAGS = [
+    "not interested",
+    "ni",
+    "invalid",
+    "wrong number",
+    "junk",
+    "lost",
+    "closed lost",
+    "dropped",
+    "unqualified",
+    "do not call",
+]
+REACTIVATED_NEGATIVE_TAT_HOURS = 24.0
+
+# Custom per-tag TAT overrides (in hours) for any other specific tags in SuperLeap:
+CUSTOM_TAG_TAT_HOURS = {
+    "new": 4.0,
+    "fresh": 4.0,
+    "unassigned": 0.0,
+    "reactivated": 24.0,
+}
+
+# Selectors for the SuperLeap Leads List / Reactivated Filter View
+SNIPER_SELECTORS = {
+    # Saved filter button/tab or filter menu trigger
+    "saved_filter_trigger": "[data-testid*='filter' i], button:has-text('Filter'), button:has-text('Saved'), .saved-filters",
+    # Row selector inside the SuperLeap leads table/list
+    "lead_row": "tbody tr, [role='row'], .lead-row, [data-testid*='lead-row' i]",
+    # Inside a row (or lead detail page), how to change owner:
+    "owner_dropdown_trigger": "[data-testid*='owner' i], [aria-label*='Owner' i], .owner-select, .assignee-select, td[data-column='owner']",
+    # On an individual lead page, selector for Owner field:
+    "lead_page_owner_trigger": "[data-testid*='owner' i], [aria-label*='Owner' i], label:has-text('Owner') + div, label:has-text('Assigned') + div",
+}
+
+
