@@ -2,6 +2,8 @@
 
 Zero-click post-call workflow for SuperLeap CRM + Google Sheets, paired with a **24/7 Hourly Reactivated Lead Sniper & Anti-Theft Watchdog**.
 
+> 📖 **Read the full guide:** See [**`DOCUMENTATION.md`**](DOCUMENTATION.md) for the complete architecture diagram, the exact checklist of private info to enter, the ₹0/$0 free-tier breakdown, security/PII protections, and real-world voice note examples.
+
 ## Folder Contents
 
 | File | Purpose |

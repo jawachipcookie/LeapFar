@@ -339,3 +339,4 @@ def get_stats_summary() -> dict:
             "stolen_count": stolen,
             "recent_events": [dict(r) for r in recent_events],
         }
+

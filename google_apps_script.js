@@ -23,6 +23,10 @@ const PERSONAL_TAB_NAME = "Leads";
 const TEAM_MASTER_SHEET_ID = "PUT_TEAM_MASTER_SHEET_ID_HERE";
 const TEAM_MASTER_TAB_NAME = "Sheet1"; // Exact tab name at the bottom of the Team Master Sheet
 
+// 2. Shared Secret Token (Must match WEBHOOK_SECRET in your local `.env` file!)
+//    Blocks any unauthorized request from writing to your Google Sheets.
+const WEBHOOK_SECRET = "CHANGE_ME_TO_MATCH_YOUR_ENV_WEBHOOK_SECRET";
+
 // Optional: Your name if the Team Master Sheet has an "Associate / BDA Name" column
 const MY_ASSOCIATE_NAME = "YOUR_NAME_HERE";
 
@@ -45,6 +49,18 @@ function doGet(e) {
 function doPost(e) {
   try {
     const data = JSON.parse(e.postData.contents);
+
+    // Security check: Reject any request that doesn't include your secret token
+    if (
+      WEBHOOK_SECRET &&
+      WEBHOOK_SECRET !== "CHANGE_ME_TO_MATCH_YOUR_ENV_WEBHOOK_SECRET" &&
+      data.secret !== WEBHOOK_SECRET
+    ) {
+      return ContentService.createTextOutput(
+        JSON.stringify({ status: "error", message: "Unauthorized: Invalid WEBHOOK_SECRET" })
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
     const now = new Date();
 
     // ------------------------------------------------------------------------

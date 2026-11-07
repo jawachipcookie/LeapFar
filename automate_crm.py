@@ -129,10 +129,15 @@ def parse_voice_note(audio_path: str) -> CallOutcome:
 
 
 def parse_text_note(text_input: str) -> CallOutcome:
+    # Privacy safeguard: scrub any 10-digit phone numbers or email addresses before sending to LLM
+    import re
+    sanitized_text = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b", "[EMAIL_REDACTED]", text_input)
+    sanitized_text = re.sub(r"(?:\+?91[-\s]?)?[6-9]\d{9}\b", "[PHONE_REDACTED]", sanitized_text)
+
     client = get_gemini_client()
     response = client.models.generate_content(
         model=config.GEMINI_MODEL,
-        contents=[f"{build_system_prompt()}\n\nAssociate Update:\n{text_input}"],
+        contents=[f"{build_system_prompt()}\n\nAssociate Update:\n{sanitized_text}"],
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=CallOutcome,
@@ -346,6 +351,7 @@ def push_to_sheets(lead_meta: dict, outcome: CallOutcome) -> dict:
 
     follow_up_combined = f"{outcome.follow_up_date or ''} {outcome.follow_up_time or ''}".strip()
     payload = {
+        "secret": config.WEBHOOK_SECRET,
         "lead_name": lead_meta.get("lead_name", outcome.lead_name_override or "Unknown Lead"),
         "lead_phone": lead_meta.get("lead_phone", ""),
         "lead_url": lead_meta.get("lead_url", ""),
