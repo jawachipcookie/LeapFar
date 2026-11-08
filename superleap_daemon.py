@@ -187,15 +187,143 @@ def extract_via_local_ollama(voice_path: Optional[str], raw_text: Optional[str])
     return DispositionPayload.model_validate_json(content)
 
 
+def extract_via_local_rules(voice_path: Optional[str], raw_text: Optional[str]) -> DispositionPayload:
+    """
+    Zero-API / Zero-Cloud Fallback Parser:
+    Works with 0 external API keys! If a voice note is sent, uses local CPU `faster-whisper`
+    if installed; if text is sent (e.g. dictated via your phone keyboard's built-in mic button),
+    maps keywords deterministically to the exact 23 SuperLeap sub-dispositions.
+    """
+    text_content = raw_text or ""
+    if voice_path and not text_content:
+        try:
+            from faster_whisper import WhisperModel
+            whisper = WhisperModel("base", device="cpu", compute_type="int8")
+            segments, _ = whisper.transcribe(voice_path)
+            text_content = " ".join(seg.text for seg in segments).strip()
+        except ImportError:
+            raise RuntimeError(
+                "No GEMINI_API_KEY configured for raw .ogg audio. Either:\n"
+                "1. Use your phone keyboard's mic button to dictate text into Telegram (0 API keys needed!), OR\n"
+                "2. Run `pip install faster-whisper` for offline CPU voice transcription, OR\n"
+                "3. Add a free GEMINI_API_KEY in `.env`."
+            )
+
+    clean = scrub_pii(text_content.strip())
+    lower = clean.lower()
+
+    # 1. Check if Not Connected was explicitly stated
+    if any(k in lower for k in ("dnp", "did not pick", "rnr", "not reachable", "switched off", "busy")):
+        dnp_match = re.search(r"dnp\s*([1-5])", lower)
+        sub_nc: NotConnectedSubDisposition = f"DNP {dnp_match.group(1)}" if dnp_match else "DNP 1"  # type: ignore
+        reason: NotConnectedReason = "Did Not Pick (DNP)"
+        if "switch" in lower or "network" in lower:
+            reason = "Switched Off / No Network"
+        elif "busy" in lower:
+            reason = "Number Busy"
+        elif "reject" in lower or "cut" in lower:
+            reason = "Call Rejected / Disconnected By User"
+        return DispositionPayload(
+            call_disposition="Not Connected",
+            not_connected_sub_disposition=sub_nc,
+            not_connected_reason=reason,
+            follow_up_type="No date" if sub_nc == "DNP 5" else "Tomorrow",
+            website_notes=clean,
+            personal_sheet_notes=clean,
+            is_vc_booked=False,
+        )
+
+    # 2. Map Connected Sub-Disposition from keywords
+    sub_c: ConnectedSubDisposition = "Follow-up 1"
+    keyword_map: list[tuple[tuple[str, ...], ConnectedSubDisposition]] = [
+        (("agreed to enroll", "ready to enroll"), "Agreed to Enroll"),
+        (("likely to enroll", "high intent"), "Likely to Enroll"),
+        (("qualified", "vc booked", "vc scheduled", "vc done", "booked vc"), "Qualified"),
+        (("pipeline", "pipelined"), "Pipeline"),
+        (("follow up 2", "follow-up 2", "fu2", "second follow"), "Follow-up 2"),
+        (("whatsapp", "wa follow"), "WhatsApp Follow up"),
+        (("pocket",), "Pocket Courses"),
+        (("exploring", "looking for course"), "Exploring Courses"),
+        (("financial", "budget", "emi", "loan", "money issue"), "Financial Issues"),
+        (("classroom", "offline"), "Classroom Lead"),
+        (("enroll later", "next batch", "next month"), "Enroll Later"),
+        (("language",), "Language Barrier"),
+        (("thought free", "free course"), "Thought Free"),
+        (("not aware",), "Not Aware of the Course"),
+        (("not looking",), "Not Looking for the Course"),
+        (("did not apply", "didn't apply"), "Did Not Apply"),
+        (("dormant",), "Dormant"),
+        (("not eligible", "ineligible"), "Not Eligible"),
+        (("dnd", "do not disturb", "stop calling"), "DND"),
+        (("invalid", "wrong number"), "Invalid"),
+        (("junk", "spam"), "Junk"),
+        (("not interested", "ni "), "Not Interested"),
+    ]
+    for phrases, target_sub in keyword_map:
+        if any(p in lower for p in phrases):
+            sub_c = target_sub
+            break
+
+    # 3. Determine Follow-Up Type & Day
+    no_date_subs = {"Not Interested", "Junk", "Invalid", "DND", "Not Eligible", "Did Not Apply"}
+    follow_type: Literal["Today", "Tomorrow", "No date", "Custom"] = (
+        "No date" if sub_c in no_date_subs else "Tomorrow"
+    )
+    day_num: Optional[int] = None
+
+    day_match = re.search(r"\b(?:on the|date|day)\s+(\d{1,2})(?:st|nd|rd|th)?\b", lower)
+    if day_match and 1 <= int(day_match.group(1)) <= 31:
+        follow_type = "Custom"
+        day_num = int(day_match.group(1))
+    elif "today" in lower or "tonight" in lower:
+        follow_type = "Today"
+    elif "no date" in lower or "no follow" in lower:
+        follow_type = "No date"
+
+    # 4. VC Detection & Timing Extraction
+    is_vc = sub_c in ("Qualified", "Agreed to Enroll") or any(
+        w in lower for w in ("vc ", "vc booked", "vc scheduled", "video call", "demo booked")
+    )
+    vc_time_val = None
+    if is_vc:
+        time_match = re.search(
+            r"((?:today|tomorrow|\d{1,2}\s*[a-zA-Z]{3,9})?\s*(?:at\s*)?\d{1,2}(?::\d{2})?\s*(?:am|pm))",
+            clean,
+            re.IGNORECASE,
+        )
+        vc_time_val = time_match.group(1).strip() if time_match else follow_type
+
+    return DispositionPayload(
+        call_disposition="Connected",
+        connected_sub_disposition=sub_c,
+        follow_up_type=follow_type,
+        follow_up_day_of_month=day_num,
+        website_notes=clean,
+        personal_sheet_notes=clean,
+        is_vc_booked=is_vc,
+        vc_time=vc_time_val,
+        vc_typing=vc_time_val,
+    )
+
+
 def extract_disposition_from_input(
     voice_path: Optional[str] = None, raw_text: Optional[str] = None
 ) -> DispositionPayload:
-    """Extracts validated `DispositionPayload` via Gemini 2.5 Flash or 100% Local Ollama."""
+    """
+    Extracts validated `DispositionPayload`:
+      - If `AI_PROVIDER=local_ollama`: uses local faster-whisper + Ollama.
+      - If `AI_PROVIDER=local_rules` OR if `GEMINI_API_KEY` is not set: uses 100% local rule parser!
+      - Otherwise: uses Gemini 2.5 Flash Free Tier.
+    """
     if config.AI_PROVIDER == "local_ollama":
         return extract_via_local_ollama(voice_path, raw_text)
 
-    if not config.GEMINI_API_KEY or "YOUR_GEMINI" in config.GEMINI_API_KEY:
-        raise ValueError("GEMINI_API_KEY is not set in `.env`.")
+    if (
+        config.AI_PROVIDER in ("local_rules", "none", "local")
+        or not config.GEMINI_API_KEY
+        or "YOUR_GEMINI" in config.GEMINI_API_KEY
+    ):
+        return extract_via_local_rules(voice_path, raw_text)
 
     client = genai.Client(api_key=config.GEMINI_API_KEY)
     prompt = build_extraction_prompt()
@@ -297,23 +425,34 @@ async def fill_superleap_form(page: Page, payload: DispositionPayload) -> dict:
         pass
 
     # 1. Set Call Disposition ("Connected" or "Not Connected")
-    # Note: "Connected" is a substring of "Not Connected", so check with regex!
     disposition_container = page.locator("text=Call Disposition").locator("..")
     current_disp_text = await disposition_container.inner_text()
-    if payload.call_disposition == "Connected":
-        already_selected = bool(re.search(r"(?<!Not\s)\bConnected\b", current_disp_text))
-    else:
-        already_selected = "Not Connected" in current_disp_text
-
-    if not already_selected:
-        clear_btn = disposition_container.locator("button, svg, [aria-label*='clear' i], text=×, text=x").first
+    needs_clear = (
+        ("Not Connected" in current_disp_text)
+        if payload.call_disposition == "Connected"
+        else bool(re.search(r"(?<!Not\s)\bConnected\b", current_disp_text) and "Not Connected" not in current_disp_text)
+    )
+    if needs_clear:
+        clear_btn = disposition_container.locator("button, svg, [aria-label*='clear' i]").first
         if await clear_btn.count() > 0:
             try:
                 await clear_btn.click(timeout=1500)
+                await page.wait_for_timeout(150)
             except Exception:
                 pass
-        await page.get_by_text(payload.call_disposition, exact=True).first.click()
-        await page.wait_for_timeout(250)
+
+    disp_target = disposition_container.get_by_text(payload.call_disposition, exact=True)
+    if await disp_target.count() > 0:
+        await disp_target.first.click()
+    elif payload.call_disposition == "Not Connected" and "Not Connected" in current_disp_text:
+        pass  # Already selected as "Not Connected ×" chip
+    else:
+        exact_disp = page.get_by_text(payload.call_disposition, exact=True)
+        if await exact_disp.count() > 0:
+            await exact_disp.first.click()
+        else:
+            await disposition_container.get_by_text(payload.call_disposition, exact=False).first.click()
+    await page.wait_for_timeout(250)
 
     # 2. Set Call Sub Disposition
     await page.get_by_text("Select an option").first.click()
@@ -343,8 +482,12 @@ async def fill_superleap_form(page: Page, payload: DispositionPayload) -> dict:
     await page.wait_for_timeout(200)
 
     # 3. Set Follow Up Date modal
-    follow_up_field = page.locator("text=Follow Up Date").locator("..").locator("input, button, .date-trigger, div").last
-    await follow_up_field.click()
+    # Click the visible field immediately following the "Follow Up Date" label
+    follow_up_sibling = page.locator("text=Follow Up Date").locator("xpath=following-sibling::*[1]")
+    if await follow_up_sibling.count() > 0:
+        await follow_up_sibling.first.click()
+    else:
+        await page.locator("text=Follow Up Date").locator("..").click()
     await page.wait_for_timeout(250)
     if payload.follow_up_type in ("Today", "Tomorrow", "No date"):
         await page.get_by_text(payload.follow_up_type, exact=True).last.click()

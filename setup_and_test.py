@@ -120,28 +120,29 @@ async def run_diagnostics():
             print(f"  ❌ Could not reach Telegram API: {e}")
 
     # ------------------------------------------------------------------------
-    # [4/6] Gemini 2.5 Flash Free-Tier Extraction Check
+    # [4/6] Call-to-JSON Extraction Check (Gemini or 100% Local Rule Engine)
     # ------------------------------------------------------------------------
-    print("\n[4/6] Testing Gemini 2.5 Flash Call-to-JSON Extraction...")
-    if "GEMINI_API_KEY" in missing_env:
-        print("  ⏭️  Skipped (GEMINI_API_KEY not set in `.env` yet).")
-    else:
-        sample_note = (
-            "Connected with the lead, he is a final year B.Tech student interested in the AI ML program. "
-            "Needs to discuss fee EMI options with his father. Follow up tomorrow at 6 PM."
+    print("\n[4/6] Testing Call-to-JSON Extraction Engine...")
+    sample_note = (
+        "Connected with the lead, he is a final year B.Tech student exploring courses. "
+        "VC booked Today at 7:00 PM. Follow up on the 14th."
+    )
+    try:
+        outcome = automate_crm.parse_text_note(sample_note)
+        engine_label = (
+            "100% Local Zero-API Rule Engine"
+            if ("GEMINI_API_KEY" in missing_env or config.AI_PROVIDER in ("local_rules", "none", "local"))
+            else f"Gemini ({config.GEMINI_MODEL})"
         )
-        try:
-            outcome = automate_crm.parse_text_note(sample_note)
-            print("  ✅ Gemini 2.5 Flash structured extraction succeeded!")
-            print(f"     • Call Disp     : {outcome.call_disposition}")
-            print(f"     • Sub Disp      : {outcome.connected_sub_disposition or outcome.not_connected_sub_disposition}")
-            print(f"     • Follow-Up     : {outcome.follow_up_type} (Day: {outcome.follow_up_day_of_month})")
-            print(f"     • Website Note  : {outcome.website_notes}")
-            print(f"     • Personal Note : {outcome.personal_sheet_notes}")
-            print(f"     • VC Booked?    : {outcome.is_vc_booked}")
-            passed += 1
-        except Exception as e:
-            print(f"  ❌ Gemini API test failed: {e}")
+        print(f"  ✅ {engine_label} extraction succeeded!")
+        print(f"     • Call Disp     : {outcome.call_disposition}")
+        print(f"     • Sub Disp      : {outcome.connected_sub_disposition or outcome.not_connected_sub_disposition}")
+        print(f"     • Follow-Up     : {outcome.follow_up_type} (Day: {outcome.follow_up_day_of_month})")
+        print(f"     • Website Note  : {outcome.website_notes}")
+        print(f"     • VC Booked?    : {outcome.is_vc_booked} (VC Time: {outcome.vc_time})")
+        passed += 1
+    except Exception as e:
+        print(f"  ❌ Extraction test failed: {e}")
 
     # ------------------------------------------------------------------------
     # [5/6] Google Sheets Webhook Check
