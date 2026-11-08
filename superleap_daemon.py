@@ -94,8 +94,12 @@ class DispositionPayload(BaseModel):
     is_vc_booked: bool = Field(
         description="True if lead is Qualified / VC scheduled and must be added to the Team Master Sheet."
     )
+    vc_time: Optional[str] = Field(
+        None,
+        description="Exact VC date/time for the Team Master Sheet (e.g. 'Today 7:00 PM' or '09 Nov 6:30 PM') if is_vc_booked is True. No remarks.",
+    )
     vc_typing: Optional[str] = Field(
-        None, description="Formatted VC summary for the Team Master Sheet if is_vc_booked is True."
+        None, description="Legacy alias for vc_time if is_vc_booked is True."
     )
 
     @model_validator(mode="after")
@@ -287,16 +291,27 @@ async def fill_superleap_form(page: Page, payload: DispositionPayload) -> dict:
         pass
 
     # 1. Set Call Disposition ("Connected" or "Not Connected")
+    # Note: "Connected" is a substring of "Not Connected", so check with regex!
     disposition_container = page.locator("text=Call Disposition").locator("..")
     current_disp_text = await disposition_container.inner_text()
-    if payload.call_disposition not in current_disp_text:
-        clear_btn = disposition_container.locator("button, svg, text=×, text=x").first
+    if payload.call_disposition == "Connected":
+        already_selected = bool(re.search(r"(?<!Not\s)\bConnected\b", current_disp_text))
+    else:
+        already_selected = "Not Connected" in current_disp_text
+
+    if not already_selected:
+        clear_btn = disposition_container.locator("button, svg, [aria-label*='clear' i], text=×, text=x").first
         if await clear_btn.count() > 0:
-            await clear_btn.click()
-        await page.get_by_text(payload.call_disposition, exact=True).click()
+            try:
+                await clear_btn.click(timeout=1500)
+            except Exception:
+                pass
+        await page.get_by_text(payload.call_disposition, exact=True).first.click()
+        await page.wait_for_timeout(250)
 
     # 2. Set Call Sub Disposition
     await page.get_by_text("Select an option").first.click()
+    await page.wait_for_timeout(250)
     sub_disp_value = (
         payload.connected_sub_disposition
         if payload.call_disposition == "Connected"
@@ -310,25 +325,42 @@ async def fill_superleap_form(page: Page, payload: DispositionPayload) -> dict:
     )
 
     search_input = page.get_by_placeholder("Search here")
-    if await search_input.is_visible():
-        await search_input.fill(ui_sub_disp_text)
+    if await search_input.count() > 0 and await search_input.first.is_visible():
+        await search_input.first.fill(ui_sub_disp_text)
         await page.wait_for_timeout(200)
-    await page.get_by_text(ui_sub_disp_text, exact=True).last.click()
+
+    exact_opt = page.get_by_text(ui_sub_disp_text, exact=True)
+    if await exact_opt.count() > 0:
+        await exact_opt.last.click()
+    else:
+        await page.get_by_text(ui_sub_disp_text, exact=False).last.click()
+    await page.wait_for_timeout(200)
 
     # 3. Set Follow Up Date modal
-    follow_up_field = page.locator("text=Follow Up Date").locator("..").locator("input, div").last
+    follow_up_field = page.locator("text=Follow Up Date").locator("..").locator("input, button, .date-trigger, div").last
     await follow_up_field.click()
+    await page.wait_for_timeout(250)
     if payload.follow_up_type in ("Today", "Tomorrow", "No date"):
-        await page.get_by_text(payload.follow_up_type, exact=True).click()
+        await page.get_by_text(payload.follow_up_type, exact=True).last.click()
     elif payload.follow_up_type == "Custom" and payload.follow_up_day_of_month:
         await page.get_by_text(str(payload.follow_up_day_of_month), exact=True).first.click()
-    await page.get_by_role("button", name="Ok").click()
+    await page.wait_for_timeout(150)
+    ok_btn = page.get_by_role("button", name="Ok")
+    if await ok_btn.count() > 0 and await ok_btn.first.is_visible():
+        await ok_btn.first.click()
+    await page.wait_for_timeout(200)
 
     # 4. If Not Connected, fill 'Reason For Call Not Connected'
     if payload.call_disposition == "Not Connected" and payload.not_connected_reason:
         reason_dropdown = page.locator("text=Reason For Call Not Connected").locator("..")
-        await reason_dropdown.get_by_text("Select an option").click()
+        select_trigger = reason_dropdown.get_by_text("Select an option")
+        if await select_trigger.count() > 0:
+            await select_trigger.first.click()
+        else:
+            await reason_dropdown.click()
+        await page.wait_for_timeout(200)
         await page.get_by_text(payload.not_connected_reason, exact=True).last.click()
+        await page.wait_for_timeout(200)
 
     # 5. Fill Website Notes field
     notes_box = page.locator(config.SUPERLEAP_SELECTORS["notes_box"]).first
@@ -406,12 +438,19 @@ async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
                     return
 
                 next_dnp = compute_next_dnp(page_text)
+                dnp_num = int(re.search(r"(\d)", next_dnp).group(1)) if re.search(r"(\d)", next_dnp) else 1
+
+                # Smart DNP Lifecycle Rules:
+                # - DNP 1 & 2: Follow-up Tomorrow (Call again)
+                # - DNP 3 & 4: Follow-up Tomorrow, DO NOT CALL AGAIN -> Escalate to WhatsApp
+                # - DNP 5    : Dead lead -> Set Follow-up to "No date" & let human decide (DNP 5 / Junk / Not Reachable)
+                dnp_followup = "No date" if dnp_num >= 5 else "Tomorrow"
 
                 auto_dnp_payload = DispositionPayload(
                     call_disposition="Not Connected",
                     not_connected_sub_disposition=next_dnp,
                     not_connected_reason="Did Not Pick (DNP)",
-                    follow_up_type="Tomorrow",
+                    follow_up_type=dnp_followup,
                     website_notes=f"Auto-logged: Outbound call not connected ({next_dnp}).",
                     personal_sheet_notes=f"Outbound Not Connected - {next_dnp}",
                     is_vc_booked=False,
@@ -424,16 +463,27 @@ async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
                     "lead_phone": result["lead_phone"],
                     "lead_url": result["lead_url"],
                     "disposition": next_dnp,
-                    "follow_up_date": "Tomorrow",
+                    "follow_up_date": dnp_followup,
                     "crm_notes": auto_dnp_payload.website_notes,
                     "personal_notes": auto_dnp_payload.personal_sheet_notes,
                     "is_vc_booked": False,
-                    "vc_typing": "",
+                    "vc_time": "",
                 }
 
-                keyboard = InlineKeyboardMarkup([
+                # Build WhatsApp deep link if phone number is visible on page
+                digits = "".join(ch for ch in (result.get("lead_phone") or "") if ch.isdigit())[-10:]
+                wa_url = f"https://wa.me/91{digits}" if len(digits) == 10 else None
+
+                if dnp_num >= 5:
+                    action_banner = "💀 **DEAD LEAD (`DNP 5`) — Human Decision Required**\n_Follow-up set to `No date`. Keep in DNP 5 or mark Not Reachable / Junk below:_"
+                elif dnp_num >= 3:
+                    action_banner = "📵 **`DNP 3+` REACHED — DO NOT CALL AGAIN!**\n_Unreachable too long — escalate via WhatsApp instead._"
+                else:
+                    action_banner = "📞 **Standard DNP — Scheduled for Callback Tomorrow**"
+
+                buttons = [
                     [
-                        InlineKeyboardButton("✅ Submit DNP Now", callback_data="SUBMIT_FORM"),
+                        InlineKeyboardButton(f"✅ Submit {next_dnp}", callback_data="SUBMIT_FORM"),
                         InlineKeyboardButton("📴 Switched Off", callback_data="REASON_SWITCHED_OFF"),
                     ],
                     [
@@ -443,7 +493,11 @@ async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
                     [
                         InlineKeyboardButton("❌ Cancel", callback_data="CANCEL_FORM"),
                     ],
-                ])
+                ]
+                if wa_url:
+                    buttons.insert(0, [InlineKeyboardButton("💬 Message Lead on WhatsApp", url=wa_url)])
+
+                keyboard = InlineKeyboardMarkup(buttons)
 
                 with open(result["screenshot_path"], "rb") as photo:
                     await context.bot.send_photo(
@@ -451,10 +505,11 @@ async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
                         photo=photo,
                         caption=(
                             f"🔔 **15-Min Watcher: Outbound Not Connected**\n"
-                            f"• **Lead:** {result['lead_name']}\n"
+                            f"{action_banner}\n\n"
+                            f"• **Lead:** [{result['lead_name']}]({result['lead_url']})\n"
+                            f"• **Phone:** `{result.get('lead_phone') or 'See CRM'}`\n"
                             f"• **Staged:** `Not Connected` → `{next_dnp}`\n"
-                            f"• **Reason:** `Did Not Pick (DNP)`\n"
-                            f"• **Follow-up:** `Tomorrow`\n"
+                            f"• **Follow-up:** `{dnp_followup}`\n"
                             f"• **Mode:** `{RUNTIME_RUN_MODE}`"
                         ),
                         parse_mode="Markdown",
@@ -566,6 +621,7 @@ async def handle_connected_note(update: Update, context: ContextTypes.DEFAULT_TY
             disposition=active_sub or "",
         )
 
+        vc_time_clean = payload.vc_time or payload.vc_typing or follow_up_label
         sheet_payload = {
             "lead_name": result["lead_name"],
             "lead_phone": result.get("lead_phone", ""),
@@ -575,7 +631,8 @@ async def handle_connected_note(update: Update, context: ContextTypes.DEFAULT_TY
             "crm_notes": payload.website_notes,
             "personal_notes": payload.personal_sheet_notes,
             "is_vc_booked": payload.is_vc_booked,
-            "vc_typing": payload.vc_typing or payload.website_notes,
+            "vc_time": vc_time_clean if payload.is_vc_booked else "",
+            "vc_typing": vc_time_clean if payload.is_vc_booked else "",
         }
         context.user_data["pending_sheet_payload"] = sheet_payload
         context.application.bot_data["pending_sheet_payload"] = sheet_payload
@@ -793,14 +850,27 @@ async def cmd_myleads(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for ev in stats["recent_events"]
     ]
     events_block = "\n".join(events_lines) if events_lines else "_No ownership transfers logged yet._"
+
+    lead_lines = []
+    for ld in stats.get("my_active_leads", [])[:10]:
+        digits = "".join(ch for ch in (ld.get("lead_phone") or "") if ch.isdigit())[-10:]
+        wa_link = f" | [💬 WA](https://wa.me/91{digits})" if len(digits) == 10 else ""
+        phone_str = f"`{ld.get('lead_phone')}`" if ld.get("lead_phone") else ""
+        lead_lines.append(
+            f"• [{ld['lead_name']}]({ld.get('lead_url') or '#'}) — `{ld.get('disposition_tag')}` {phone_str}{wa_link}"
+        )
+    leads_block = "\n".join(lead_lines) if lead_lines else "_No leads recorded yet._"
+
     await update.message.reply_text(
-        f"📊 **Lead Watchdog Database**\n"
+        f"📊 **Lead Watchdog & Clean Follow-Up List**\n"
         f"• **Total Tracked:** `{stats['total_tracked']}`\n"
         f"• **Your Protected Leads:** `{stats['my_leads']}`\n"
         f"• **Captured By You:** `{stats['captured_count']}`\n"
         f"• **Stolen From You:** `{stats['stolen_count']}`\n\n"
-        f"**Recent Events:**\n{events_block}",
+        f"**Your Recent Leads (Call / 1-Tap WA):**\n{leads_block}\n\n"
+        f"**Recent Ownership Events:**\n{events_block}",
         parse_mode="Markdown",
+        disable_web_page_preview=True,
     )
 
 

@@ -392,14 +392,65 @@ async def scrape_reactivated_leads_from_page(page: Page) -> list[dict]:
 # ============================================================================
 async def change_lead_owner_on_superleap(page: Page, lead: dict, new_owner_name: str) -> bool:
     """
-    Changes the owner of an eligible out-of-TAT lead to `new_owner_name`.
-    Tries inline row owner dropdown first; if not editable inline, opens the lead URL cleanly,
-    updates the Owner dropdown, and returns to the list with human-like delays.
+    Captures an eligible out-of-TAT reactivated lead by:
+      1. Opening the lead detail page
+      2. Writing `TC` (`config.CAPTURE_COMMENT_TEXT`) in the comments of the lead & posting it
+      3. Changing the Owner of the lead to `new_owner_name`
     """
     sel = config.SNIPER_SELECTORS
-    await asyncio.sleep(random.uniform(1.2, 2.8))
+    comment_text = config.CAPTURE_COMMENT_TEXT or "TC"
+    await asyncio.sleep(random.uniform(1.2, 2.5))
 
-    # Strategy A: Inline table row owner dropdown
+    # Navigate to lead detail page so we can both write "TC" in comments and change Owner
+    if lead.get("lead_url"):
+        prev_url = page.url
+        try:
+            await page.goto(lead["lead_url"], wait_until="domcontentloaded")
+            await asyncio.sleep(random.uniform(1.8, 3.0))
+
+            # Step 1: Write "TC" in the lead's comments / activity notes
+            try:
+                comment_box = page.locator(sel["lead_comment_input"]).first
+                if await comment_box.count() > 0:
+                    await comment_box.click(timeout=2000)
+                    await comment_box.fill(comment_text)
+                    await asyncio.sleep(random.uniform(0.4, 0.9))
+                    post_btn = page.locator(sel["lead_comment_submit"]).first
+                    if await post_btn.count() > 0 and await post_btn.is_visible():
+                        await post_btn.click(timeout=2000)
+                    else:
+                        await comment_box.press("Enter")
+                    await asyncio.sleep(random.uniform(0.8, 1.5))
+                    logger.info(f"Posted '{comment_text}' comment on lead {lead['lead_name']}")
+            except Exception as comm_err:
+                logger.warning(f"Could not post '{comment_text}' comment on {lead['lead_name']}: {comm_err}")
+
+            # Step 2: Change Owner dropdown to `new_owner_name`
+            owner_trigger = page.locator(sel["lead_page_owner_trigger"]).first
+            if await owner_trigger.count() > 0:
+                await owner_trigger.click(timeout=3000)
+                await asyncio.sleep(random.uniform(0.7, 1.4))
+                search_in = page.get_by_placeholder("Search here")
+                if await search_in.count() > 0 and await search_in.first.is_visible():
+                    await search_in.first.fill(new_owner_name)
+                    await asyncio.sleep(0.3)
+                opt = page.get_by_role("option", name=new_owner_name, exact=False)
+                if await opt.count() > 0:
+                    await opt.first.click(timeout=2500)
+                else:
+                    await page.get_by_text(new_owner_name, exact=False).last.click(timeout=2500)
+                await asyncio.sleep(random.uniform(1.2, 2.2))
+                return True
+        except Exception as e:
+            logger.warning(f"Could not capture lead on detail page for {lead['lead_name']}: {e}")
+        finally:
+            try:
+                await page.goto(prev_url, wait_until="domcontentloaded")
+                await asyncio.sleep(random.uniform(1.5, 2.5))
+            except Exception:
+                pass
+
+    # Fallback: Inline table row owner dropdown if row doesn't have a separate detail URL
     try:
         rows = page.locator(sel["lead_row"])
         row_idx = lead.get("row_index", -1)
@@ -412,41 +463,13 @@ async def change_lead_owner_on_superleap(page: Page, lead: dict, new_owner_name:
                 opt = page.get_by_role("option", name=new_owner_name, exact=False)
                 if await opt.count() > 0:
                     await opt.first.click(timeout=2500)
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
                     return True
                 text_opt = page.get_by_text(new_owner_name, exact=False)
                 if await text_opt.count() > 0:
-                    await text_opt.first.click(timeout=2500)
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
+                    await text_opt.last.click(timeout=2500)
                     return True
     except Exception as e:
-        logger.debug(f"Inline owner change fallback to lead detail page: {e}")
-
-    # Strategy B: Navigate to lead detail URL and change Owner there
-    if lead.get("lead_url"):
-        prev_url = page.url
-        try:
-            await page.goto(lead["lead_url"], wait_until="domcontentloaded")
-            await asyncio.sleep(random.uniform(1.8, 3.2))
-            owner_trigger = page.locator(sel["lead_page_owner_trigger"]).first
-            if await owner_trigger.count() > 0:
-                await owner_trigger.click(timeout=3000)
-                await asyncio.sleep(random.uniform(0.7, 1.4))
-                opt = page.get_by_role("option", name=new_owner_name, exact=False)
-                if await opt.count() > 0:
-                    await opt.first.click(timeout=2500)
-                else:
-                    await page.get_by_text(new_owner_name, exact=False).first.click(timeout=2500)
-                await asyncio.sleep(random.uniform(1.2, 2.2))
-                return True
-        except Exception as e:
-            logger.warning(f"Could not change owner on detail page for {lead['lead_name']}: {e}")
-        finally:
-            try:
-                await page.goto(prev_url, wait_until="domcontentloaded")
-                await asyncio.sleep(random.uniform(1.5, 2.5))
-            except Exception:
-                pass
+        logger.debug(f"Inline owner change failed: {e}")
 
     return False
 
@@ -586,6 +609,7 @@ async def run_reactivated_sniper_sweep(auto_claim: bool = False) -> dict:
                     notifications.append(
                         f"🎯 **AUTO-CAPTURED REACTIVATED LEAD!**\n"
                         f"• **Lead:** [{lead_name}]({lead_url or '#'})\n"
+                        f"• **Action:** Wrote `{config.CAPTURE_COMMENT_TEXT}` in comments & changed Owner\n"
                         f"• **Previous Owner:** `{owner or 'Unassigned'}` ➔ **`{config.CRM_OWNER_NAME}`**\n"
                         f"• **Tag:** `{tag}`\n"
                         f"• **Why Eligible:** {tat_eval['reason']}"

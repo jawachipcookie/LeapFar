@@ -46,11 +46,12 @@ SUPERLEAP_FILTER_URL = os.getenv(
 ).strip()
 POCKET_COURSES_LABEL = os.getenv("POCKET_COURSES_LABEL", "Pocket Courses").strip()
 
-# Loop C: 24/7 Hourly Reactivated Lead Sniper settings
+# Loop C: 24/7 (Every 15 Mins) Reactivated Lead Sniper settings
 CRM_OWNER_NAME = os.getenv("CRM_OWNER_NAME", "").strip()
 SNIPER_ENABLED = os.getenv("SNIPER_ENABLED", "true").strip().lower() in ("true", "1", "yes")
-SNIPER_INTERVAL_MINUTES = int(os.getenv("SNIPER_INTERVAL_MINUTES", "60").strip() or "60")
+SNIPER_INTERVAL_MINUTES = int(os.getenv("SNIPER_INTERVAL_MINUTES", "15").strip() or "15")
 SNIPER_AUTO_CLAIM = os.getenv("SNIPER_AUTO_CLAIM", "false").strip().lower() in ("true", "1", "yes")
+CAPTURE_COMMENT_TEXT = os.getenv("CAPTURE_COMMENT_TEXT", "TC").strip() or "TC"
 REACTIVATED_FILTER_NAME = os.getenv("REACTIVATED_FILTER_NAME", "Reactivated").strip()
 REACTIVATED_FILTER_URL = os.getenv("REACTIVATED_FILTER_URL", "").strip()
 STATE_DB_PATH = os.getenv("STATE_DB_PATH", "leapfar_state.db").strip()
@@ -205,4 +206,7 @@ SNIPER_SELECTORS = {
     "lead_row": "tbody tr, [role='row'], .lead-row, [data-testid*='lead-row' i]",
     "owner_dropdown_trigger": "[data-testid*='owner' i], [aria-label*='Owner' i], .owner-select, .assignee-select, td[data-column='owner']",
     "lead_page_owner_trigger": "[data-testid*='owner' i], [aria-label*='Owner' i], label:has-text('Owner') + div, label:has-text('Assigned') + div",
+    # Selectors for writing "TC" in the lead's comments/notes when capturing an out-of-TAT reactivated lead
+    "lead_comment_input": "textarea[placeholder*='comment' i], textarea[placeholder*='note' i], input[placeholder*='comment' i], [contenteditable='true'], textarea",
+    "lead_comment_submit": "button:has-text('Post'), button:has-text('Add Comment'), button:has-text('Comment'), button:has-text('Save'), button:has-text('Send'), button[type='submit']",
 }

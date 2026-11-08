@@ -332,11 +332,15 @@ def get_stats_summary() -> dict:
         recent_events = conn.execute(
             "SELECT * FROM ownership_events ORDER BY id DESC LIMIT 5"
         ).fetchall()
+        my_active_leads = conn.execute(
+            "SELECT * FROM tracked_leads WHERE ever_owned_by_me = 1 ORDER BY last_seen_at DESC LIMIT 15"
+        ).fetchall()
         return {
             "total_tracked": total,
             "my_leads": mine,
             "captured_count": captured,
             "stolen_count": stolen,
             "recent_events": [dict(r) for r in recent_events],
+            "my_active_leads": [dict(r) for r in my_active_leads],
         }
 
