@@ -3,11 +3,12 @@ __pycache__/
 *.pyc
 .env
 temp_voice_*.ogg
+temp_call_note.ogg
 temp_audio_*
+staged_form_preview.png
+*.png
 captured_superleap_*.json
 ChromeSuperleapProfile/
 *.db
 *.sqlite
 *.sqlite3
-
-
