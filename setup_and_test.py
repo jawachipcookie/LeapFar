@@ -22,6 +22,7 @@ from playwright.async_api import async_playwright
 import config
 import state_db
 import lead_sniper
+import chrome_history_watcher
 import automate_crm
 
 
@@ -86,7 +87,9 @@ async def run_diagnostics():
         assert pipe_prot["eligible"] is False and pipe_prot["category"] == "PROTECTED_PIPELINE"
 
         stats = state_db.get_stats_summary()
-        print("  ✅ DNP Auto-Incrementer (`DNP 1 -> DNP 5`), TAT Engine & SQLite DB verified!")
+        hist_leads = chrome_history_watcher.read_local_chrome_history_sqlite(lookback_hours=48)
+        print("  ✅ DNP Auto-Incrementer (`DNP 1 -> DNP 5`), TAT Engine & Chrome History Reader verified!")
+        print(f"     • Chrome History   ➔ Discovered {len(hist_leads)} unique visited SuperLeap lead(s) in last 48h")
         print(f"     • DNP 2 (25.5h)    ➔ Eligible: {dnp_ok['eligible']} ({dnp_ok['reason']})")
         print(f"     • Follow-up 1 (7d+)➔ Eligible: {fu_ok['eligible']} ({fu_ok['reason']})")
         print(f"     • Qualified (500h) ➔ Eligible: {pipe_prot['eligible']} ({pipe_prot['reason']})")

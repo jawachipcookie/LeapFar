@@ -474,19 +474,102 @@ async def change_lead_owner_on_superleap(page: Page, lead: dict, new_owner_name:
     return False
 
 
+async def inspect_single_targeted_lead_page(page: Page, lead_url: str) -> Optional[dict]:
+    """
+    Opens a specific Targeted or Reassigned lead URL directly, scrapes its current Owner,
+    Last Disposition tag, and Last Activity timestamp so we can check if it has gone out of TAT.
+    """
+    try:
+        await page.goto(lead_url, wait_until="domcontentloaded", timeout=15000)
+        await asyncio.sleep(random.uniform(1.5, 2.5))
+
+        page_text = await page.inner_text("body")
+        now = datetime.now()
+
+        # 1. Lead Name
+        lead_name = "Targeted Lead"
+        try:
+            loc = page.locator(config.SUPERLEAP_SELECTORS["lead_name_header"]).first
+            if await loc.count() > 0:
+                lead_name = (await loc.inner_text(timeout=1500)).strip()
+        except Exception:
+            pass
+
+        # 2. Lead Phone
+        lead_phone = ""
+        try:
+            p_loc = page.locator(config.SUPERLEAP_SELECTORS["lead_phone"]).first
+            if await p_loc.count() > 0:
+                lead_phone = (await p_loc.inner_text(timeout=1500)).strip()
+        except Exception:
+            pass
+
+        # 3. Current Owner
+        current_owner = ""
+        try:
+            owner_loc = page.locator(config.SNIPER_SELECTORS["lead_page_owner_trigger"]).first
+            if await owner_loc.count() > 0:
+                current_owner = (await owner_loc.inner_text(timeout=1500)).strip()
+        except Exception:
+            pass
+
+        # 4. Last Disposition Tag & Last Activity Time from page text
+        disposition_tag = "Targeted"
+        all_known_tags = (
+            config.PROTECTED_PIPELINE_TAGS
+            + config.DNP_TAGS
+            + config.FOLLOWUP_TAGS
+            + config.NEGATIVE_TAGS
+        )
+        text_lower = page_text.lower()
+        for t in all_known_tags:
+            if t in text_lower:
+                disposition_tag = t
+                break
+
+        # Find relative or absolute time after "Last Disposition Details" or in activity feed
+        last_activity_raw = ""
+        idle_hours = None
+        for line in page_text.splitlines():
+            line_clean = line.strip()
+            age = parse_activity_age_hours(line_clean, now)
+            if age is not None:
+                last_activity_raw = line_clean
+                idle_hours = age
+                break
+
+        return {
+            "row_index": -1,
+            "lead_name": lead_name,
+            "lead_phone": lead_phone,
+            "lead_url": lead_url,
+            "current_owner": current_owner,
+            "disposition_tag": disposition_tag,
+            "last_activity_raw": last_activity_raw,
+            "idle_hours": idle_hours,
+        }
+    except Exception as e:
+        logger.debug(f"Could not inspect targeted lead {lead_url}: {e}")
+        return None
+
+
 # ============================================================================
-# 5. MAIN HOURLY SWEEP ORCHESTRATOR
+# 5. MAIN 15-MINUTE ACQUIRER SWEEP ORCHESTRATOR
 # ============================================================================
 async def run_reactivated_sniper_sweep(auto_claim: bool = False) -> dict:
     """
-    Connects to Chrome over CDP, scans the SuperLeap 'Reactivated' filter,
-    checks every lead against SQLite state + TAT rules, optionally claims out-of-TAT leads,
+    Connects to Chrome over CDP and checks BOTH:
+      1. Your Targeted & Reassigned Leads Watchlist (`state_db.get_targeted_and_reassigned_leads()`)
+      2. The SuperLeap 'Reactivated' filter list
+    Evaluates TAT rules (`DNP >= 24h`, `Follow-up >= 7d`, `Pipelined = Never touch`),
+    writes `TC` in comments + changes Owner to `CRM_OWNER_NAME` when out of TAT,
     and returns structured notifications for Telegram.
     """
     state_db.init_db()
     notifications = []
     summary = {
         "scanned_count": 0,
+        "targeted_checked": 0,
         "stolen_alerts": [],
         "captured_leads": [],
         "eligible_to_claim": [],
@@ -499,7 +582,7 @@ async def run_reactivated_sniper_sweep(auto_claim: bool = False) -> dict:
     async with async_playwright() as p:
         browser = await p.chromium.connect_over_cdp(config.CDP_URL)
 
-        # Find a SuperLeap tab (prefer a list/filter tab so we never interrupt an active call form!)
+        # Find a SuperLeap tab
         list_page = None
         fallback_page = None
         for ctx in browser.contexts:
@@ -516,13 +599,36 @@ async def run_reactivated_sniper_sweep(auto_claim: bool = False) -> dict:
 
         target_page = list_page or fallback_page
         if not target_page:
-            raise RuntimeError("No open SuperLeap tab found in Chrome for the hourly Reactivated sweep.")
+            raise RuntimeError("No open SuperLeap tab found in Chrome for the 15-min Lead Acquirer sweep.")
 
-        # Activate the pre-saved "Reactivated" filter
+        # --------------------------------------------------------------------
+        # PART A: Check Targeted & Reassigned Leads Watchlist First
+        # --------------------------------------------------------------------
+        targeted_rows = state_db.get_targeted_and_reassigned_leads()
+        targeted_leads = []
+        for t_row in targeted_rows[:15]:
+            t_url = t_row.get("lead_url")
+            if t_url:
+                inspected = await inspect_single_targeted_lead_page(target_page, t_url)
+                if inspected:
+                    targeted_leads.append(inspected)
+        summary["targeted_checked"] = len(targeted_leads)
+
+        # --------------------------------------------------------------------
+        # PART B: Activate & Scrape Pre-Saved "Reactivated" Filter View
+        # --------------------------------------------------------------------
         await ensure_reactivated_filter_view(target_page)
+        filter_leads = await scrape_reactivated_leads_from_page(target_page)
 
-        # Scrape all visible leads in the Reactivated filter
-        leads = await scrape_reactivated_leads_from_page(target_page)
+        # Combine Targeted/Reassigned leads + Reactivated filter leads (deduplicated by URL/name)
+        seen_urls = set()
+        leads = []
+        for item in targeted_leads + filter_leads:
+            key = (item.get("lead_url") or item.get("lead_name") or "").lower()
+            if key and key not in seen_urls:
+                seen_urls.add(key)
+                leads.append(item)
+
         summary["scanned_count"] = len(leads)
 
         for lead in leads:

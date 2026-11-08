@@ -41,6 +41,7 @@ from telegram.ext import (
 import config
 import state_db
 import lead_sniper
+import chrome_history_watcher
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -273,14 +274,19 @@ async def fill_superleap_form(page: Page, payload: DispositionPayload) -> dict:
 
         await page.route("**/*", block_writes)
 
-    lead_url = page.url
+    lead_url = page.url.split("#")[0].split("?")[0].rstrip("/")
+    lead_name = "Current Active Lead"
     try:
-        lead_name = await page.locator(config.SUPERLEAP_SELECTORS["lead_name_header"]).first.inner_text(
-            timeout=2000
-        )
-        lead_name = lead_name.strip()
+        title_name = (await page.title()).split("|")[0].strip()
+        if title_name and title_name.lower() != "superleap":
+            lead_name = title_name
+        else:
+            lead_name = await page.locator(
+                config.SUPERLEAP_SELECTORS["lead_name_header"]
+            ).first.inner_text(timeout=2000)
+            lead_name = lead_name.strip()
     except Exception:
-        lead_name = "Current Active Lead"
+        pass
 
     lead_phone = ""
     try:
@@ -401,49 +407,72 @@ def push_to_sheets(sheet_data: dict) -> dict:
 
 
 # ============================================================================
-# 5. LOOP A: 15-MINUTE AUTO DNP WATCHER
+# 5. LOOP A: 15-MINUTE CHROME HISTORY & WORK SYNCED TABS AUTO-DNP WATCHER
 # ============================================================================
-async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
-    """Runs every 15 minutes, checks the filtered Superleap tab for Outbound Not Connected calls."""
-    if not config.DNP_WATCHER_ENABLED:
-        return
-
-    target_chat = LAST_ACTIVE_CHAT_ID or (
-        config.ALLOWED_USER_ID if config.ALLOWED_USER_ID != 0 else None
-    )
-    if not target_chat:
-        return
+async def run_history_dnp_sweep(context: ContextTypes.DEFAULT_TYPE, target_chat: int, force_recheck: bool = False) -> dict:
+    """
+    Discovers all SuperLeap leads you visited across:
+      1. Open Chrome tabs
+      2. Work Device Synced Tabs (`chrome://history/syncedTabs`)
+      3. Local Chrome History (`History` SQLite DB & `chrome://history`)
+    Visits each unchecked lead URL, checks if you made an `Outbound Not Connected` call
+    without logging a disposition, and automatically stages/submits the Auto-DNP form!
+    Also auto-registers any visited lead owned by another rep into the Target Acquirer queue.
+    """
+    stats = {"discovered": 0, "inspected": 0, "dnp_staged": 0, "targets_added": 0}
 
     async with browser_lock:
-        try:
-            async with async_playwright() as p:
-                browser = await p.chromium.connect_over_cdp(config.CDP_URL)
-                b_context = browser.contexts[0]
+        async with async_playwright() as p:
+            browser = await p.chromium.connect_over_cdp(config.CDP_URL)
+            b_context = browser.contexts[0]
 
-                watcher_page = None
-                for pg in b_context.pages:
-                    if config.SUPERLEAP_URL_MATCH in pg.url.lower():
-                        watcher_page = pg
-                        break
-                if not watcher_page:
-                    return
+            visited_leads = await chrome_history_watcher.discover_all_visited_superleap_leads(
+                b_context, lookback_hours=12, max_leads=25
+            )
+            stats["discovered"] = len(visited_leads)
+            if not visited_leads:
+                return stats
 
-                await watcher_page.reload(wait_until="networkidle")
-                await watcher_page.wait_for_timeout(1500)
+            # Use existing SuperLeap tab or open one
+            sl_pages = [
+                pg for pg in b_context.pages if config.SUPERLEAP_URL_MATCH in pg.url.lower()
+            ]
+            watcher_page = sl_pages[0] if sl_pages else await b_context.new_page()
 
-                page_text = await watcher_page.inner_text("body")
-                if "Outbound Not Connected" not in page_text and "Last Disposition Details" not in page_text:
-                    return
-                if "Outbound Not Connected" not in page_text:
-                    return
+            for item in visited_leads:
+                lead_url = item["lead_url"]
+                visit_iso = item["visited_at"]
 
+                if not force_recheck and state_db.was_history_visit_already_checked(lead_url, visit_iso):
+                    continue
+
+                info = await chrome_history_watcher.inspect_lead_page_for_pending_dnp_or_target(
+                    watcher_page, lead_url
+                )
+                stats["inspected"] += 1
+
+                # Record visit in SQLite (auto-adds to Target Watchlist if owned by another rep!)
+                state_db.mark_history_visit_checked(
+                    lead_url=lead_url,
+                    visit_iso=visit_iso,
+                    lead_name=info["lead_name"],
+                    lead_phone=info["lead_phone"],
+                    current_owner=info["current_owner"],
+                )
+                if info["current_owner"] and not state_db.is_me(info["current_owner"]):
+                    stats["targets_added"] += 1
+
+                if not info["needs_auto_dnp"]:
+                    continue
+
+                page_text = info["page_text"]
                 next_dnp = compute_next_dnp(page_text)
                 dnp_num = int(re.search(r"(\d)", next_dnp).group(1)) if re.search(r"(\d)", next_dnp) else 1
 
                 # Smart DNP Lifecycle Rules:
                 # - DNP 1 & 2: Follow-up Tomorrow (Call again)
                 # - DNP 3 & 4: Follow-up Tomorrow, DO NOT CALL AGAIN -> Escalate to WhatsApp
-                # - DNP 5    : Dead lead -> Set Follow-up to "No date" & let human decide (DNP 5 / Junk / Not Reachable)
+                # - DNP 5    : Dead lead -> Set Follow-up to "No date" & let human decide
                 dnp_followup = "No date" if dnp_num >= 5 else "Tomorrow"
 
                 auto_dnp_payload = DispositionPayload(
@@ -452,11 +481,12 @@ async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
                     not_connected_reason="Did Not Pick (DNP)",
                     follow_up_type=dnp_followup,
                     website_notes=f"Auto-logged: Outbound call not connected ({next_dnp}).",
-                    personal_sheet_notes=f"Outbound Not Connected - {next_dnp}",
+                    personal_sheet_notes=f"Outbound Not Connected - {next_dnp} (via {item['source']})",
                     is_vc_booked=False,
                 )
 
                 result = await fill_superleap_form(watcher_page, auto_dnp_payload)
+                stats["dnp_staged"] += 1
 
                 context.application.bot_data["pending_sheet_payload"] = {
                     "lead_name": result["lead_name"],
@@ -470,7 +500,6 @@ async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
                     "vc_time": "",
                 }
 
-                # Build WhatsApp deep link if phone number is visible on page
                 digits = "".join(ch for ch in (result.get("lead_phone") or "") if ch.isdigit())[-10:]
                 wa_url = f"https://wa.me/91{digits}" if len(digits) == 10 else None
 
@@ -504,9 +533,10 @@ async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
                         chat_id=target_chat,
                         photo=photo,
                         caption=(
-                            f"🔔 **15-Min Watcher: Outbound Not Connected**\n"
+                            f"🔔 **History/Tab Watcher: Outbound Not Connected**\n"
                             f"{action_banner}\n\n"
                             f"• **Lead:** [{result['lead_name']}]({result['lead_url']})\n"
+                            f"• **Source:** `{item['source']}`\n"
                             f"• **Phone:** `{result.get('lead_phone') or 'See CRM'}`\n"
                             f"• **Staged:** `Not Connected` → `{next_dnp}`\n"
                             f"• **Follow-up:** `{dnp_followup}`\n"
@@ -515,8 +545,29 @@ async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
                         parse_mode="Markdown",
                         reply_markup=keyboard,
                     )
-        except Exception as e:
-            logger.debug(f"15-min DNP Watcher check skipped: {e}")
+
+                # In STAGE_AND_SCREENSHOT mode, pause on the staged lead so the user can tap Confirm!
+                if RUNTIME_RUN_MODE == "STAGE_AND_SCREENSHOT":
+                    break
+
+    return stats
+
+
+async def dnp_watcher_job(context: ContextTypes.DEFAULT_TYPE):
+    """Runs every 15 minutes, scans Chrome History + Work Synced Tabs + Open Tabs for un-dispositioned calls."""
+    if not config.DNP_WATCHER_ENABLED:
+        return
+
+    target_chat = LAST_ACTIVE_CHAT_ID or (
+        config.ALLOWED_USER_ID if config.ALLOWED_USER_ID != 0 else None
+    )
+    if not target_chat:
+        return
+
+    try:
+        await run_history_dnp_sweep(context, target_chat, force_recheck=False)
+    except Exception as e:
+        logger.debug(f"15-min History DNP Watcher check skipped: {e}")
 
 
 # ============================================================================
@@ -762,14 +813,60 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• **15-Min Auto-DNP Watcher:** `{'ON' if config.DNP_WATCHER_ENABLED else 'OFF'}`\n"
         f"• **60-Min Reactivated Sniper:** `{'AUTO-CLAIM' if RUNTIME_SNIPER_AUTO_CLAIM else 'WATCH-ONLY'}`\n\n"
         f"**Commands:**\n"
+        f"• `/checkcalls` — Scan Chrome History + Work Synced Tabs for un-dispositioned calls\n"
+        f"• `/target <url>` — Add a lead URL to the Target Watchlist for out-of-TAT capture\n"
         f"• `/mode` — Cycle `NETWORK_BLOCKED` ➔ `STAGE_AND_SCREENSHOT` ➔ `FULL_AUTO`\n"
-        f"• `/scan` — Run immediate Reactivated Leads TAT sweep\n"
+        f"• `/scan` — Run immediate Reactivated + Targeted Leads TAT sweep\n"
         f"• `/sniper` — Toggle Reactivated Lead Auto-Claim ON/OFF\n"
-        f"• `/myleads` — View SQLite anti-theft watchdog stats\n"
+        f"• `/myleads` — View SQLite anti-theft watchdog & clean follow-up list\n"
         f"• `/status` — Check Chrome port 9222 & active SuperLeap tab\n"
         f"• `/id` — Show your Telegram numeric ID for `.env`"
     )
     await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+async def cmd_checkcalls(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    msg = await update.message.reply_text(
+        "🔍 Scanning Open Tabs + Work Device Synced Tabs (`chrome://history/syncedTabs`) + Chrome History..."
+    )
+    try:
+        stats = await run_history_dnp_sweep(
+            context, update.effective_chat.id, force_recheck=True
+        )
+        await msg.edit_text(
+            f"✅ **Chrome History & Synced Tabs Sweep Complete**\n"
+            f"• **Visited Leads Discovered:** `{stats['discovered']}`\n"
+            f"• **Pages Inspected:** `{stats['inspected']}`\n"
+            f"• **Auto-DNP Forms Staged/Logged:** `{stats['dnp_staged']}`\n"
+            f"• **Other-Rep Leads Added to Target Acquirer:** `{stats['targets_added']}`",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        await msg.edit_text(f"❌ History check failed: `{e}`", parse_mode="Markdown")
+
+
+async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_text(
+            "🎯 **Usage:** `/target https://app.superleap.com/leads/...`\n"
+            "Adds a specific lead URL to your 15-minute Target Acquirer watchlist so the bot writes `TC` and claims ownership the moment its TAT expires!",
+            parse_mode="Markdown",
+        )
+        return
+    target_url = args[0].strip()
+    state_db.add_targeted_lead(target_url, notes="Added via /target command")
+    await update.message.reply_text(
+        f"🎯 **Added to Target Acquirer Watchlist!**\n"
+        f"• **URL:** {target_url}\n"
+        f"• The 15-minute Lead Acquirer will check its TAT (`DNP >= 24h`, `Follow-up >= 7d`) and automatically write `{config.CAPTURE_COMMENT_TEXT}` + switch Owner to `{config.CRM_OWNER_NAME}` once eligible.",
+        parse_mode="Markdown",
+        disable_web_page_preview=True,
+    )
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -939,6 +1036,9 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("checkcalls", cmd_checkcalls))
+    app.add_handler(CommandHandler("history", cmd_checkcalls))
+    app.add_handler(CommandHandler("target", cmd_target))
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("dryrun", cmd_mode))
     app.add_handler(CommandHandler("sniper", cmd_sniper))

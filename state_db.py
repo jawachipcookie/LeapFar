@@ -36,10 +36,25 @@ def init_db() -> None:
                 idle_hours REAL,
                 first_seen_at TEXT,
                 last_seen_at TEXT,
-                last_notified_event TEXT
+                last_notified_event TEXT,
+                personal_notes TEXT DEFAULT '',
+                next_followup_at TEXT DEFAULT '',
+                reminder_sent INTEGER DEFAULT 1
             )
             """
         )
+        # Ensure new columns exist if database was created by an earlier version
+        for col_def in (
+            "personal_notes TEXT DEFAULT ''",
+            "next_followup_at TEXT DEFAULT ''",
+            "reminder_sent INTEGER DEFAULT 1",
+            "is_target INTEGER DEFAULT 0",
+            "last_dnp_checked_visit TEXT DEFAULT ''",
+        ):
+            try:
+                conn.execute(f"ALTER TABLE tracked_leads ADD COLUMN {col_def}")
+            except sqlite3.OperationalError:
+                pass
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS ownership_events (
@@ -70,9 +85,9 @@ def is_me(owner_name: Optional[str]) -> bool:
 
 
 def normalize_lead_key(lead_url: str = "", lead_phone: str = "", lead_name: str = "") -> str:
-    """Builds a stable unique key for a lead across filter scans."""
+    """Builds a stable unique key for a lead across filter scans (strips #hash and ?query)."""
     if lead_url:
-        clean_url = lead_url.split("?")[0].rstrip("/").lower()
+        clean_url = lead_url.split("#")[0].split("?")[0].rstrip("/").lower()
         if clean_url and not clean_url.endswith("/leads"):
             return f"url:{clean_url}"
     if lead_phone:
@@ -83,15 +98,24 @@ def normalize_lead_key(lead_url: str = "", lead_phone: str = "", lead_name: str 
     return f"name:{clean_name}"
 
 
-def record_my_active_lead(lead_name: str, lead_url: str = "", lead_phone: str = "", disposition: str = "") -> None:
+def record_my_active_lead(
+    lead_name: str,
+    lead_url: str = "",
+    lead_phone: str = "",
+    disposition: str = "",
+    personal_notes: str = "",
+    next_followup_at: str = "",
+) -> None:
     """
     Called whenever you disposition a lead via voice/text so it is permanently marked
-    as yours (`ever_owned_by_me = 1`) for anti-theft monitoring.
+    as yours (`ever_owned_by_me = 1`) for anti-theft monitoring AND scheduled for a
+    single non-spammy follow-up reminder if `next_followup_at` is set.
     """
     init_db()
     lead_key = normalize_lead_key(lead_url, lead_phone, lead_name)
     now = datetime.now().isoformat()
     my_owner = config.CRM_OWNER_NAME or "Me"
+    reminder_flag = 0 if next_followup_at else 1
 
     with get_conn() as conn:
         existing = conn.execute(
@@ -109,10 +133,24 @@ def record_my_active_lead(lead_name: str, lead_url: str = "", lead_phone: str = 
                     current_owner = ?,
                     ever_owned_by_me = 1,
                     disposition_tag = COALESCE(NULLIF(?, ''), disposition_tag),
+                    personal_notes = COALESCE(NULLIF(?, ''), personal_notes),
+                    next_followup_at = ?,
+                    reminder_sent = ?,
                     last_seen_at = ?
                 WHERE lead_key = ?
                 """,
-                (lead_name, lead_phone, lead_url, my_owner, disposition, now, lead_key),
+                (
+                    lead_name,
+                    lead_phone,
+                    lead_url,
+                    my_owner,
+                    disposition,
+                    personal_notes,
+                    next_followup_at,
+                    reminder_flag,
+                    now,
+                    lead_key,
+                ),
             )
         else:
             conn.execute(
@@ -121,12 +159,196 @@ def record_my_active_lead(lead_name: str, lead_url: str = "", lead_phone: str = 
                     lead_key, lead_name, lead_phone, lead_url,
                     current_owner, previous_owner, ever_owned_by_me,
                     disposition_tag, last_activity_raw, idle_hours,
-                    first_seen_at, last_seen_at, last_notified_event
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'Just now', 0.0, ?, ?, '')
+                    first_seen_at, last_seen_at, last_notified_event,
+                    personal_notes, next_followup_at, reminder_sent
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'Just now', 0.0, ?, ?, '', ?, ?, ?)
                 """,
-                (lead_key, lead_name, lead_phone, lead_url, my_owner, my_owner, disposition, now, now),
+                (
+                    lead_key,
+                    lead_name,
+                    lead_phone,
+                    lead_url,
+                    my_owner,
+                    my_owner,
+                    disposition,
+                    now,
+                    now,
+                    personal_notes,
+                    next_followup_at,
+                    reminder_flag,
+                ),
             )
         conn.commit()
+
+
+def get_due_followup_reminders() -> list[dict]:
+    """Returns leads whose scheduled follow-up time has arrived and haven't been reminded yet."""
+    init_db()
+    now_iso = datetime.now().isoformat()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM tracked_leads
+            WHERE ever_owned_by_me = 1
+              AND reminder_sent = 0
+              AND next_followup_at != ''
+              AND next_followup_at <= ?
+            """,
+            (now_iso,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def mark_reminder_sent(lead_key: str) -> None:
+    init_db()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE tracked_leads SET reminder_sent = 1 WHERE lead_key = ?",
+            (lead_key,),
+        )
+        conn.commit()
+
+
+def was_history_visit_already_checked(lead_url: str, visit_iso: str) -> bool:
+    """Returns True if we already inspected this lead URL at or after `visit_iso`."""
+    init_db()
+    lead_key = normalize_lead_key(lead_url=lead_url)
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT last_dnp_checked_visit FROM tracked_leads WHERE lead_key = ?",
+            (lead_key,),
+        ).fetchone()
+        if not row or not row["last_dnp_checked_visit"]:
+            return False
+        return row["last_dnp_checked_visit"] >= visit_iso
+
+
+def mark_history_visit_checked(
+    lead_url: str,
+    visit_iso: str,
+    lead_name: str = "",
+    lead_phone: str = "",
+    current_owner: str = "",
+) -> None:
+    """Marks a Chrome History / Synced Tab lead URL as checked for pending DNP disposition."""
+    init_db()
+    lead_key = normalize_lead_key(lead_url=lead_url, lead_phone=lead_phone, lead_name=lead_name)
+    now = datetime.now().isoformat()
+    owned_by_me = 1 if is_me(current_owner) else 0
+    # If owned by someone else and we visited it, automatically watch it as a target!
+    auto_target = 1 if (current_owner and not owned_by_me) else 0
+
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT * FROM tracked_leads WHERE lead_key = ?", (lead_key,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE tracked_leads
+                SET lead_name = COALESCE(NULLIF(?, ''), lead_name),
+                    lead_phone = COALESCE(NULLIF(?, ''), lead_phone),
+                    lead_url = COALESCE(NULLIF(?, ''), lead_url),
+                    current_owner = COALESCE(NULLIF(?, ''), current_owner),
+                    is_target = CASE WHEN ? = 1 THEN 1 ELSE is_target END,
+                    last_dnp_checked_visit = ?,
+                    last_seen_at = ?
+                WHERE lead_key = ?
+                """,
+                (lead_name, lead_phone, lead_url, current_owner, auto_target, visit_iso, now, lead_key),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO tracked_leads (
+                    lead_key, lead_name, lead_phone, lead_url,
+                    current_owner, previous_owner, ever_owned_by_me,
+                    disposition_tag, last_activity_raw, idle_hours,
+                    first_seen_at, last_seen_at, last_notified_event,
+                    is_target, last_dnp_checked_visit
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 0.0, ?, ?, '', ?, ?)
+                """,
+                (
+                    lead_key,
+                    lead_name or "Visited Lead",
+                    lead_phone,
+                    lead_url,
+                    current_owner,
+                    current_owner,
+                    owned_by_me,
+                    now,
+                    now,
+                    auto_target,
+                    visit_iso,
+                ),
+            )
+        conn.commit()
+
+
+def add_targeted_lead(lead_url: str, lead_name: str = "Targeted Lead", notes: str = "") -> str:
+    """Adds a specific SuperLeap lead URL to the Target Watchlist for out-of-TAT acquisition."""
+    init_db()
+    clean_url = lead_url.split("?")[0].rstrip("/")
+    lead_key = normalize_lead_key(lead_url=clean_url, lead_name=lead_name)
+    now = datetime.now().isoformat()
+
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT * FROM tracked_leads WHERE lead_key = ?", (lead_key,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE tracked_leads
+                SET is_target = 1,
+                    lead_url = ?,
+                    personal_notes = COALESCE(NULLIF(?, ''), personal_notes),
+                    last_seen_at = ?
+                WHERE lead_key = ?
+                """,
+                (clean_url, notes, now, lead_key),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO tracked_leads (
+                    lead_key, lead_name, lead_phone, lead_url,
+                    current_owner, previous_owner, ever_owned_by_me,
+                    disposition_tag, last_activity_raw, idle_hours,
+                    first_seen_at, last_seen_at, last_notified_event,
+                    personal_notes, is_target
+                ) VALUES (?, ?, '', ?, '', '', 0, 'Targeted', '', 0.0, ?, ?, '', ?, 1)
+                """,
+                (lead_key, lead_name, clean_url, now, now, notes),
+            )
+        conn.commit()
+    return lead_key
+
+
+def get_targeted_and_reassigned_leads() -> list[dict]:
+    """
+    Returns all leads that should be directly checked by the 15-minute Lead Acquirer:
+      1. Leads explicitly targeted (`is_target = 1`) and not yet owned by you
+      2. Leads that used to be yours (`ever_owned_by_me = 1`) but were reassigned to someone else
+    """
+    init_db()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM tracked_leads
+            WHERE lead_url != ''
+              AND (is_target = 1 OR ever_owned_by_me = 1)
+            ORDER BY last_seen_at DESC
+            LIMIT 40
+            """
+        ).fetchall()
+        results = []
+        for r in rows:
+            d = dict(r)
+            # Only need to acquire if not currently owned by me (or if owner is unknown)
+            if not is_me(d.get("current_owner")):
+                results.append(d)
+        return results
 
 
 def evaluate_and_update_lead_state(
