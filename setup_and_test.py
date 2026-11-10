@@ -44,7 +44,7 @@ async def run_diagnostics():
     missing_env = []
     if not config.TELEGRAM_BOT_TOKEN or "YOUR_TELEGRAM" in config.TELEGRAM_BOT_TOKEN:
         missing_env.append("TELEGRAM_BOT_TOKEN")
-    if not config.GEMINI_API_KEY or "YOUR_GEMINI" in config.GEMINI_API_KEY:
+    if config.AI_PROVIDER == "gemini" and (not config.GEMINI_API_KEY or "YOUR_GEMINI" in config.GEMINI_API_KEY):
         missing_env.append("GEMINI_API_KEY")
     if not config.APPS_SCRIPT_WEBHOOK_URL or "YOUR_APPS_SCRIPT" in config.APPS_SCRIPT_WEBHOOK_URL:
         missing_env.append("APPS_SCRIPT_WEBHOOK_URL")

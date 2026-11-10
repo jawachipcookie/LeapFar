@@ -42,6 +42,7 @@ import config
 import state_db
 import lead_sniper
 import chrome_history_watcher
+import telephony_harvester
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -884,6 +885,67 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.answer()
     action = query.data or ""
 
+    if action.startswith("QUICK_DISP:"):
+        chosen_sub = action.split("QUICK_DISP:", 1)[1]
+        no_date_subs = {"Not Interested", "Junk", "Invalid", "DND", "Not Eligible", "Did Not Apply"}
+        f_type = "No date" if chosen_sub in no_date_subs else "Tomorrow"
+        is_vc = chosen_sub in ("Qualified", "Agreed to Enroll")
+        quick_payload = DispositionPayload(
+            call_disposition="Connected",
+            connected_sub_disposition=chosen_sub,  # type: ignore
+            follow_up_type=f_type,  # type: ignore
+            website_notes=f"Call connected - {chosen_sub}",
+            personal_sheet_notes=f"Quick disposition via Telegram: {chosen_sub}",
+            is_vc_booked=is_vc,
+            vc_time="Tomorrow" if is_vc else None,
+        )
+        async with browser_lock:
+            async with async_playwright() as p:
+                browser = await p.chromium.connect_over_cdp(config.CDP_URL)
+                sl_pages = [
+                    pg for ctx in browser.contexts for pg in ctx.pages
+                    if config.SUPERLEAP_URL_MATCH in pg.url.lower()
+                ]
+                if not sl_pages:
+                    await query.message.reply_text("❌ No active SuperLeap tab found in Chrome.")
+                    return
+                res = await fill_superleap_form(sl_pages[0], quick_payload)
+
+        sheet_payload = {
+            "lead_name": res["lead_name"],
+            "lead_phone": res.get("lead_phone", ""),
+            "lead_url": res["lead_url"],
+            "disposition": chosen_sub,
+            "follow_up_date": f_type,
+            "crm_notes": quick_payload.website_notes,
+            "personal_notes": quick_payload.personal_sheet_notes,
+            "is_vc_booked": is_vc,
+            "vc_time": "Tomorrow" if is_vc else "",
+        }
+        context.user_data["pending_sheet_payload"] = sheet_payload
+        context.application.bot_data["pending_sheet_payload"] = sheet_payload
+
+        confirm_kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Confirm & Submit Form", callback_data="SUBMIT_FORM"),
+                InlineKeyboardButton("❌ Cancel", callback_data="CANCEL_FORM"),
+            ]
+        ])
+        with open(res["screenshot_path"], "rb") as photo:
+            await context.bot.send_photo(
+                chat_id=update.effective_chat.id,
+                photo=photo,
+                caption=(
+                    f"🎯 **Staged Quick Disposition (`{RUNTIME_RUN_MODE}`)**\n"
+                    f"• **Lead:** {res['lead_name']}\n"
+                    f"• **Disposition:** `Connected` → `{chosen_sub}`\n"
+                    f"• **Follow-up:** `{f_type}`"
+                ),
+                parse_mode="Markdown",
+                reply_markup=None if RUNTIME_RUN_MODE == "FULL_AUTO" else confirm_kb,
+            )
+        return
+
     if action == "CANCEL_FORM":
         await query.edit_message_caption(
             caption=(query.message.caption or "") + "\n\n🚫 **CANCELLED (Not Submitted)**",
@@ -956,6 +1018,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• **15-Min Auto-DNP Watcher:** `{'ON' if config.DNP_WATCHER_ENABLED else 'OFF'}`\n"
         f"• **60-Min Reactivated Sniper:** `{'AUTO-CLAIM' if RUNTIME_SNIPER_AUTO_CLAIM else 'WATCH-ONLY'}`\n\n"
         f"**Commands:**\n"
+        f"• `/disp` — 1-Tap Disposition Picker buttons (Zero AI needed!)\n"
+        f"• `/harvest` — Crawl `Telephony Dashboard > Today > Call Connected` & harvest Lead 360 + Call Audio + Your Comments into `training_vault/`\n"
         f"• `/checkcalls` — Scan Chrome History + Work Synced Tabs for un-dispositioned calls\n"
         f"• `/target <url>` — Add a lead URL to the Target Watchlist for out-of-TAT capture\n"
         f"• `/mode` — Cycle `NETWORK_BLOCKED` ➔ `STAGE_AND_SCREENSHOT` ➔ `FULL_AUTO`\n"
@@ -966,6 +1030,97 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• `/id` — Show your Telegram numeric ID for `.env`"
     )
     await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+async def cmd_disp(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Presents 1-tap buttons on Telegram to stage the exact disposition without typing or AI."""
+    if not is_authorized(update):
+        return
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📅 Follow-up 1 (Tmrw)", callback_data="QUICK_DISP:Follow-up 1"),
+            InlineKeyboardButton("📅 Follow-up 2 (Tmrw)", callback_data="QUICK_DISP:Follow-up 2"),
+        ],
+        [
+            InlineKeyboardButton("⭐ Qualified (VC)", callback_data="QUICK_DISP:Qualified"),
+            InlineKeyboardButton("🔥 Pipeline", callback_data="QUICK_DISP:Pipeline"),
+        ],
+        [
+            InlineKeyboardButton("🧭 Exploring Courses", callback_data="QUICK_DISP:Exploring Courses"),
+            InlineKeyboardButton("🎒 Pocket Courses", callback_data="QUICK_DISP:Pocket Courses"),
+        ],
+        [
+            InlineKeyboardButton("💬 WhatsApp Follow up", callback_data="QUICK_DISP:WhatsApp Follow up"),
+            InlineKeyboardButton("💰 Financial Issues", callback_data="QUICK_DISP:Financial Issues"),
+        ],
+        [
+            InlineKeyboardButton("🚫 Not Interested", callback_data="QUICK_DISP:Not Interested"),
+            InlineKeyboardButton("❌ Invalid", callback_data="QUICK_DISP:Invalid"),
+            InlineKeyboardButton("🔇 DND", callback_data="QUICK_DISP:DND"),
+        ],
+    ])
+    await update.message.reply_text(
+        "⚡ **1-Tap Disposition Picker**\nTap to stage on the currently open SuperLeap lead (or type `<Disposition> | <Notes>` directly):",
+        parse_mode="Markdown",
+        reply_markup=keyboard,
+    )
+
+
+async def cmd_harvest(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Crawls `Dashboards > Telephony Dashboard > Today > CRM_OWNER_NAME > Call Connected`,
+    clicks each lead link, and harvests Lead 360 + Background + Your Human Comments + Call Audio
+    into the gitignored `training_vault/` directory.
+    """
+    if not is_authorized(update):
+        return
+    msg = await update.message.reply_text(
+        f"🧠 Opening `Dashboards > Telephony Dashboard > Today > {config.CRM_OWNER_NAME} > Call Connected` to harvest Lead 360, Comments & Call Audio..."
+    )
+    async with browser_lock:
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.connect_over_cdp(config.CDP_URL)
+                b_context = browser.contexts[0]
+                sl_pages = [
+                    pg for pg in b_context.pages if config.SUPERLEAP_URL_MATCH in pg.url.lower()
+                ]
+                if not sl_pages:
+                    await msg.edit_text("❌ No open SuperLeap tab found in Chrome.")
+                    return
+
+                page = sl_pages[0]
+                leads = await telephony_harvester.navigate_to_telephony_dashboard_and_open_calls(
+                    page, agent_name=config.CRM_OWNER_NAME, column_type="connected"
+                )
+                if not leads:
+                    # Fallback: also harvest any connected leads visited in Chrome History today!
+                    hist_items = chrome_history_watcher.read_local_chrome_history_sqlite(
+                        lookback_hours=16, max_results=20
+                    )
+                    leads = [
+                        {"lead_name": h["title"] or "Lead", "lead_url": h["lead_url"]}
+                        for h in hist_items
+                    ]
+
+                harvested_count = 0
+                audio_count = 0
+                for item in leads[:20]:
+                    rec = await telephony_harvester.harvest_lead_360_and_calls(
+                        b_context, page, item["lead_url"], transcribe_audio=True
+                    )
+                    harvested_count += 1
+                    audio_count += len(rec.get("local_audio_files") or [])
+
+                await msg.edit_text(
+                    f"✅ **Local ML Training Harvest Complete!**\n"
+                    f"• **Leads Harvested:** `{harvested_count}`\n"
+                    f"• **Call Audio Files Downloaded:** `{audio_count}`\n"
+                    f"• **Saved To:** `{config.TRAINING_VAULT_DIR}/sales_dataset.jsonl` (Gitignored)",
+                    parse_mode="Markdown",
+                )
+        except Exception as e:
+            await msg.edit_text(f"❌ Harvest error: `{e}`", parse_mode="Markdown")
 
 
 async def cmd_checkcalls(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1179,6 +1334,8 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("disp", cmd_disp))
+    app.add_handler(CommandHandler("harvest", cmd_harvest))
     app.add_handler(CommandHandler("checkcalls", cmd_checkcalls))
     app.add_handler(CommandHandler("history", cmd_checkcalls))
     app.add_handler(CommandHandler("target", cmd_target))
