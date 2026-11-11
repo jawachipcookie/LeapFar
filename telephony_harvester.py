@@ -327,6 +327,19 @@ async def harvest_lead_360_and_calls(
         with open(dataset_jsonl, "a", encoding="utf-8") as jf:
             jf.write(json.dumps(record, ensure_ascii=False) + "\n")
 
+        # Run Forensic Telemetry & Bayesian SFT/DPO Smoothing Pipeline (MASTERPROMPT.md v4.0)
+        try:
+            import forensic_telemetry
+            forensic_out = forensic_telemetry.build_masterprompt_payload_and_training_pairs(
+                record, vault_dir=os.path.abspath(config.TRAINING_VAULT_DIR)
+            )
+            mp_input_path = os.path.join(lead_dir, "masterprompt_input.xml")
+            with open(mp_input_path, "w", encoding="utf-8") as mf:
+                mf.write(forensic_out["masterprompt_payload"])
+        except Exception as ft_err:
+            logger.debug(f"Forensic telemetry smoothing note: {ft_err}")
+
         return record
     finally:
         page.remove_listener("response", on_response)
+

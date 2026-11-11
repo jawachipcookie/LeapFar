@@ -14,6 +14,9 @@ ChromeSuperleapProfile/
 *.sqlite3
 PLAN.md
 PLAN.MD
+MASTERPROMPT.md
+MASTERPROMPT.MD
 training_vault/
 local_web_panel.py
+forensic_telemetry.py
 

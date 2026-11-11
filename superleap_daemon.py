@@ -570,18 +570,47 @@ async def run_history_dnp_sweep(context: ContextTypes.DEFAULT_TYPE, target_chat:
             browser = await p.chromium.connect_over_cdp(config.CDP_URL)
             b_context = browser.contexts[0]
 
-            visited_leads = await chrome_history_watcher.discover_all_visited_superleap_leads(
-                b_context, lookback_hours=12, max_leads=25
-            )
-            stats["discovered"] = len(visited_leads)
-            if not visited_leads:
-                return stats
-
             # Use existing SuperLeap tab or open one
             sl_pages = [
                 pg for pg in b_context.pages if config.SUPERLEAP_URL_MATCH in pg.url.lower()
             ]
             watcher_page = sl_pages[0] if sl_pages else await b_context.new_page()
+
+            # 0. Check Live Telephony Dashboard -> Today -> CRM_OWNER_NAME -> Not Connected first!
+            telephony_dnp_leads = []
+            if config.CRM_OWNER_NAME and "YOUR_CRM_OWNER" not in config.CRM_OWNER_NAME:
+                try:
+                    t_leads = await telephony_harvester.navigate_to_telephony_dashboard_and_open_calls(
+                        watcher_page, agent_name=config.CRM_OWNER_NAME, column_type="not_connected"
+                    )
+                    now_iso = datetime.now().isoformat()
+                    for tl in t_leads:
+                        telephony_dnp_leads.append(
+                            {
+                                "lead_url": tl["lead_url"],
+                                "title": tl.get("lead_name", "Lead"),
+                                "visited_at": now_iso,
+                                "source": "telephony_dashboard_today",
+                            }
+                        )
+                except Exception as tel_err:
+                    logger.debug(f"Telephony Dashboard Not-Connected check skipped: {tel_err}")
+
+            # 1-3. Combine with Open Tabs + Work Device Synced Tabs + Chrome History SQLite DB
+            history_leads = await chrome_history_watcher.discover_all_visited_superleap_leads(
+                b_context, lookback_hours=12, max_leads=25
+            )
+            seen_u = set()
+            visited_leads = []
+            for item in telephony_dnp_leads + history_leads:
+                u = item["lead_url"]
+                if u not in seen_u:
+                    seen_u.add(u)
+                    visited_leads.append(item)
+
+            stats["discovered"] = len(visited_leads)
+            if not visited_leads:
+                return stats
 
             for item in visited_leads:
                 lead_url = item["lead_url"]
