@@ -1,22 +1,45 @@
+# Python & Virtual Environments
 .venv/
+venv/
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+
+# Secrets & Local Runtime Config (NEVER commit)
 .env
-temp_voice_*.ogg
-temp_call_note.ogg
-temp_audio_*
-staged_form_preview.png
-*.png
-captured_superleap_*.json
-ChromeSuperleapProfile/
+.env.*
+!.env.example
+
+# Databases, Logs & Captured Media / DOM Artifacts
 *.db
 *.sqlite
 *.sqlite3
+*.log
+*.png
+!extension/icon*.png
+*.jpg
+*.jpeg
+*.ogg
+*.mp3
+*.wav
+*.zip
+temp_voice_*
+temp_call_note.*
+temp_audio_*
+captured_*.json
+logs/
+reports/
+training_vault/
+dist/
+Work_PC_Installation_Package/
+
+# Isolated Browser Profiles & Local Scratch Docs
+Chrome*Profile/
+*Profile/
 PLAN.md
 PLAN.MD
 MASTERPROMPT.md
 MASTERPROMPT.MD
-training_vault/
-local_web_panel.py
 forensic_telemetry.py
-
+restart_pc_*.bat

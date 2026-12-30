@@ -1,34 +1,31 @@
 r"""
 Chrome History & Work-Device Synced Tabs Watcher (`chrome_history_watcher.py`)
 ------------------------------------------------------------------------------
-Solves the missing SuperLeap filter problem:
-Since SuperLeap does not have a filter for "Leads I called that don't have a disposition yet",
-this module discovers the exact leads you visited using 3 sources:
+Discovers the exact SuperLeap leads you visited across:
   1. Currently Open Tabs in Chrome (`browser.contexts[0].pages`)
   2. Work Device Synced Tabs (`chrome://history/syncedTabs`) — pierced via Shadow DOM
-  3. Local Chrome History SQLite DB (`History` file in Chrome profile) & `chrome://history`
+  3. Local Chrome History SQLite DB (`History` file copied safely to OS temp dir with closed handles)
+  4. Optional `SUPERLEAP_FILTER_URL` (`DNP1` Smartboard)
 
-For every recently visited SuperLeap lead URL:
-  - If it has not been dispositioned since your last visit, the bot opens the lead URL,
-    checks if you made an unconnected call (`Outbound Not Connected`), and runs the
-    Auto-DNP Disposition (`DNP 1 -> DNP 5`).
-  - If the lead you visited is owned by another rep (or was reassigned away from you),
-    it automatically adds that lead URL to the **Targeted Leads Queue** so the 15-minute
-    Lead Acquirer (`lead_sniper.py`) watches its TAT and acquires it (`TC` + Owner change)
-    the moment its TAT expires!
+Includes timeline-age comparison so old, already-dispositioned `Outbound Not Connected`
+calls never trigger false-positive Auto-DNPs when revisiting an older lead profile!
 """
 
+import contextlib
+import logging
 import os
 import re
 import shutil
 import sqlite3
-import logging
+import tempfile
+import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 from playwright.async_api import BrowserContext, Page
 
 import config
-import state_db
+import lead_sniper
+import audit_logger
 
 logger = logging.getLogger("LeapFar.HistoryWatcher")
 
@@ -52,36 +49,39 @@ def is_superleap_lead_url(url: str) -> bool:
         return False
     if config.SUPERLEAP_URL_MATCH not in u:
         return False
-    return bool(re.search(r"superleap\.com/leads?/(?:records/)?[a-zA-Z0-9_-]{4,}", u))
+    return bool(re.search(r"superleap(?:\.com)?/leads?/(?:records/)?[a-zA-Z0-9_-]{4,}", u))
 
 
 def read_local_chrome_history_sqlite(lookback_hours: int = 12, max_results: int = 40) -> list[dict]:
     """
-    Copies Chrome's locked SQLite `History` file to a temporary file and queries all
-    SuperLeap lead URLs visited within the last `lookback_hours`.
-    Checks both the automation profile (`ChromeSuperleapProfile`) and default Chrome profile.
+    Copies Chrome's locked SQLite `History` file into the OS temp folder, queries visited
+    SuperLeap lead URLs using `contextlib.closing` (so Windows releases the file handle
+    immediately), and deletes the temporary copy cleanly without leaving 50 MB files behind.
     """
+    if not config.ENABLE_CHROME_SQLITE_HISTORY_COPY:
+        return []
     user_profile = os.environ.get("USERPROFILE", "")
-    local_app_data = os.environ.get("LOCALAPPDATA", "")
 
+    # SECURITY & DEFENDER BOUNDARY: Strictly read ONLY the isolated ChromeSuperleapProfile.
+    # NEVER access %LOCALAPPDATA%\Google\Chrome\User Data (personal browser profile).
     candidate_paths = [
         os.path.join(user_profile, "ChromeSuperleapProfile", "Default", "History"),
-        os.path.join(local_app_data, "Google", "Chrome", "User Data", "Default", "History"),
-        os.path.join(local_app_data, "Google", "Chrome", "User Data", "Profile 1", "History"),
     ]
 
     cutoff_dt = datetime.now() - timedelta(hours=lookback_hours)
     cutoff_webkit = int((cutoff_dt.timestamp() + WEBKIT_EPOCH_OFFSET) * 1_000_000)
 
     discovered: dict[str, dict] = {}
-    temp_db = "temp_chrome_history_copy.db"
 
     for hist_path in candidate_paths:
         if not os.path.exists(hist_path):
             continue
+        temp_db = os.path.join(
+            tempfile.gettempdir(), f"leapfar_hist_{uuid.uuid4().hex[:8]}.db"
+        )
         try:
             shutil.copy2(hist_path, temp_db)
-            with sqlite3.connect(temp_db) as conn:
+            with contextlib.closing(sqlite3.connect(temp_db, timeout=5.0)) as conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
                     """
@@ -114,11 +114,13 @@ def read_local_chrome_history_sqlite(lookback_hours: int = 12, max_results: int 
         except Exception as e:
             logger.debug(f"Could not read Chrome History SQLite at {hist_path}: {e}")
         finally:
-            if os.path.exists(temp_db):
-                try:
-                    os.remove(temp_db)
-                except Exception:
-                    pass
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                p = temp_db + suffix
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
 
     results = sorted(discovered.values(), key=lambda x: x["visited_at"], reverse=True)
     return results[:max_results]
@@ -126,15 +128,13 @@ def read_local_chrome_history_sqlite(lookback_hours: int = 12, max_results: int 
 
 async def scrape_synced_tabs_and_history_ui(context: BrowserContext, max_results: int = 30) -> list[dict]:
     """
-    Opens `chrome://history/syncedTabs` (Tabs from your work device!) and `chrome://history`
-    in a temporary background tab, pierces Chrome's WebUI Shadow DOM, and extracts all
-    SuperLeap lead URLs.
+    Opens `chrome://history/syncedTabs` and `chrome://history` in a temporary background tab,
+    pierces Chrome's WebUI Shadow DOM, and extracts all SuperLeap lead URLs.
     """
     discovered: dict[str, dict] = {}
     now_iso = datetime.now().isoformat()
     helper_page: Optional[Page] = None
 
-    # Recursive Shadow DOM link extractor for chrome://history and chrome://history/syncedTabs
     shadow_dom_js = """
     () => {
         const links = [];
@@ -199,17 +199,17 @@ async def discover_all_visited_superleap_leads(
     context: BrowserContext, lookback_hours: int = 12, max_leads: int = 30
 ) -> list[dict]:
     """
-    Combines all 3 sources of visited leads:
-      1. Currently open tabs in Chrome (`open_tab`)
-      2. Work device synced tabs (`chrome://history/syncedTabs`) & `chrome://history`
-      3. Local Chrome SQLite `History` database (`chrome_history_db`)
-    Deduplicates by URL and returns the most recently visited leads first.
+    Combines visited SuperLeap lead URLs across Open Tabs, Local Chrome History SQLite,
+    and Work Device Synced Tabs.
     """
     combined: dict[str, dict] = {}
     now_iso = datetime.now().isoformat()
 
-    # 1. Currently open SuperLeap lead tabs
     for pg in context.pages:
+        if pg.is_closed():
+            continue
+        if await lead_sniper._is_tagged_worker_page(pg):
+            continue
         if is_superleap_lead_url(pg.url):
             clean_url = normalize_superleap_record_url(pg.url)
             combined[clean_url] = {
@@ -219,35 +219,94 @@ async def discover_all_visited_superleap_leads(
                 "source": "open_tab",
             }
 
-    # 2. Local SQLite Chrome History
-    for item in read_local_chrome_history_sqlite(lookback_hours=lookback_hours, max_results=max_leads):
-        u = item["lead_url"]
-        if u not in combined:
-            combined[u] = item
+    if config.ENABLE_CHROME_SQLITE_HISTORY_COPY:
+        for item in read_local_chrome_history_sqlite(lookback_hours=lookback_hours, max_results=max_leads):
+            u = item["lead_url"]
+            if u not in combined:
+                combined[u] = item
 
-    # 3. Chrome Synced Tabs from Work Device (`chrome://history/syncedTabs`)
-    synced_items = await scrape_synced_tabs_and_history_ui(context, max_results=max_leads)
-    for item in synced_items:
-        u = item["lead_url"]
-        if u not in combined:
-            combined[u] = item
+        synced_items = await scrape_synced_tabs_and_history_ui(context, max_results=max_leads)
+        for item in synced_items:
+            u = item["lead_url"]
+            if u not in combined:
+                combined[u] = item
 
     results = list(combined.values())
     logger.info(
-        f"Discovered {len(results)} visited/synced SuperLeap lead(s) "
-        f"(Open Tabs + Work Synced Tabs + Chrome History)."
+        f"Discovered {len(results)} open SuperLeap lead tab(s)."
+    )
+    audit_logger.emit(
+        "LOOP_A_DNP",
+        "INFO",
+        "-",
+        "OPEN_TABS_SCAN",
+        f"Discovered {len(results)} open CRM lead tab(s)",
     )
     return results[:max_leads]
 
 
+def is_outbound_not_connected_pending_disposition(page_text: str) -> bool:
+    """
+    Determines if an `Outbound Not Connected` call on `page_text` is genuinely un-dispositioned,
+    preventing false positives when revisiting an older lead that already has a logged DNP:
+      1. Must contain `Outbound Not Connected`.
+      2. If `Call Connected` appears *before* (higher/newer in the activity feed than) the first
+         `Outbound Not Connected`, the latest call connected -> False.
+      3. Compares parsed age right around `Outbound Not Connected` vs `Last Disposition Details`:
+         - If the call itself is older than 3 hours AND `Last Disposition Details` has an equal or
+           fresher timestamp (`disp_age <= call_age + 0.1`), that call was already dispositioned -> False.
+    """
+    if not page_text or "outbound not connected" not in page_text.lower():
+        return False
+
+    lower = page_text.lower()
+    idx_nc = lower.find("outbound not connected")
+    idx_conn = lower.find("outbound connected")
+    if idx_conn == -1:
+        idx_conn = lower.find("call connected")
+    if 0 <= idx_conn < idx_nc:
+        return False
+
+    now = datetime.now()
+
+    # Extract timestamp snippet immediately near the first "Outbound Not Connected"
+    nc_window = page_text[idx_nc : idx_nc + 140].splitlines()
+    call_age: Optional[float] = None
+    for ln in nc_window[:2]:
+        age = lead_sniper.parse_activity_age_hours(ln, now)
+        if age is not None:
+            call_age = age
+            break
+
+    # Extract timestamp from "Last Disposition Details" block if present
+    disp_age: Optional[float] = None
+    m_disp = re.search(r"Last Disposition Details([\s\S]{0,200})", page_text, re.IGNORECASE)
+    if m_disp:
+        for ln in m_disp.group(1).splitlines():
+            age = lead_sniper.parse_activity_age_hours(ln.strip(), now)
+            if age is not None:
+                disp_age = age
+                break
+
+    if call_age is not None and disp_age is not None:
+        # If last disposition is newer than the unconnected call, or both happened together >2h ago
+        if disp_age + 0.08 < call_age:
+            return False
+        if call_age > 2.0 and abs(call_age - disp_age) <= 0.25:
+            return False
+
+    # If the unconnected call happened > 12h ago (outside today's calling session), don't auto-DNP stale calls
+    if call_age is not None and call_age > 12.0:
+        return False
+
+    return True
+
+
 async def inspect_lead_page_for_pending_dnp_or_target(page: Page, lead_url: str) -> dict:
     """
-    Visits a specific lead URL from your Chrome History / Work Synced Tabs and checks:
-      1. Who is the current Owner?
-         - If owned by someone else, returns `is_other_owner = True` + `owner`, `tag`, `idle_hours`
-           so the Lead Acquirer (`lead_sniper.py`) can track & acquire it when out of TAT!
-      2. Did you call this lead (`Outbound Not Connected`) without logging a disposition yet?
-         - Checks if `"Outbound Not Connected"` is present and needs auto-DNP disposition.
+    Visits a specific lead URL and checks:
+      1. Current Owner (auto-targets if owned by another rep)
+      2. Whether a fresh, un-dispositioned `Outbound Not Connected` call needs Auto-DNP.
     """
     if page.url.split("?")[0].rstrip("/") != lead_url.split("?")[0].rstrip("/"):
         await page.goto(lead_url, wait_until="domcontentloaded", timeout=15000)
@@ -255,7 +314,6 @@ async def inspect_lead_page_for_pending_dnp_or_target(page: Page, lead_url: str)
 
     page_text = await page.inner_text("body")
 
-    # Scrape Lead Name (SuperLeap sets page <title> to "<Lead Name> | Superleap")
     lead_name = "Unknown Lead"
     try:
         title_str = (await page.title()).split("|")[0].strip()
@@ -276,7 +334,6 @@ async def inspect_lead_page_for_pending_dnp_or_target(page: Page, lead_url: str)
     except Exception:
         pass
 
-    # Scrape Owner if visible on the lead page
     current_owner = ""
     try:
         owner_loc = page.locator(config.SNIPER_SELECTORS["lead_page_owner_trigger"]).first
@@ -285,10 +342,7 @@ async def inspect_lead_page_for_pending_dnp_or_target(page: Page, lead_url: str)
     except Exception:
         pass
 
-    # Check if there is an Outbound Not Connected call needing disposition
-    has_outbound_not_connected = "Outbound Not Connected" in page_text
-
-    # Check if the Disposition Form is visible and currently unselected / awaiting submission
+    has_pending_nc = is_outbound_not_connected_pending_disposition(page_text)
     submit_btn = page.get_by_role("button", name=config.SUPERLEAP_SELECTORS["submit_button_name"])
     form_ready = await submit_btn.count() > 0
 
@@ -298,5 +352,5 @@ async def inspect_lead_page_for_pending_dnp_or_target(page: Page, lead_url: str)
         "lead_phone": lead_phone,
         "current_owner": current_owner,
         "page_text": page_text,
-        "needs_auto_dnp": bool(has_outbound_not_connected and form_ready),
+        "needs_auto_dnp": bool(has_pending_nc and form_ready),
     }

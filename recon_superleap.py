@@ -55,7 +55,8 @@ async def run_recon():
                 print("\n👉 Open a Lead inside SuperLeap in that Chrome window and run this script again.")
             return
 
-        await target_page.bring_to_front()
+        if getattr(config, "ALLOW_WINDOW_FOCUS", False):
+            await target_page.bring_to_front()
         print(f"\n✅ Attached to SuperLeap tab: {target_page.url}")
 
         # --------------------------------------------------------------------
@@ -139,15 +140,16 @@ async def run_recon():
                     except Exception:
                         pass
 
+                # SECURITY: Never capture Authorization, Cookie, CSRF tokens, or raw PII payloads to disk
                 entry = {
                     "timestamp": datetime.now().isoformat(),
                     "method": request.method,
-                    "url": request.url,
+                    "url": request.url.split("?")[0],
                     "headers": {
                         k: v for k, v in request.headers.items()
-                        if k.lower() in ("content-type", "authorization", "x-csrf-token", "x-org-id", "accept")
+                        if k.lower() in ("content-type", "accept")
                     },
-                    "body": parsed_body,
+                    "body_keys": list(parsed_body.keys()) if isinstance(parsed_body, dict) else [],
                 }
                 captured_requests.append(entry)
                 print(f"\n🎯 CAPTURED [{request.method}] {request.url}")

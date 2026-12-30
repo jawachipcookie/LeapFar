@@ -1,0 +1,14 @@
+{
+  "leadName": "[data-testid='lead-name'], h1, header h2",
+  "leadPhone": "[data-testid='lead-phone'], a[href^='tel:']",
+  "leadStage": "[data-testid='lead-stage'], [data-stage-badge]",
+  "lastActivityAgeHours": "[data-testid='last-activity-hours']",
+  "piiRevealTriggers": "[data-testid*='pii' i], [data-testid*='reveal' i], [aria-label*='Copy' i], a[href^='tel:']",
+  "activeCallIndicators": "[data-testid='active-call-banner'], [data-call-state='connected'], button[aria-label*='End Call' i]",
+  "primaryDispositionInput": "#disp-input, [data-testid='primary-disp-input'], input[name='disposition']",
+  "subDispositionInput": "#sub-disp-input, [data-testid='sub-disp-input'], input[name='sub_disposition']",
+  "followUpInput": "#followup-input, [data-testid='followup-input'], input[name='followup_iso']",
+  "notesTextarea": "#notes-textarea, [data-testid='disposition-notes'], textarea[placeholder*='note' i], textarea",
+  "submitDispositionBtn": "#submit-disp-btn, [data-testid='submit-disposition'], button[type='submit']",
+  "dispositionSavedBanner": "[data-testid='disposition-saved-toast'], #disposition-saved-banner"
+}

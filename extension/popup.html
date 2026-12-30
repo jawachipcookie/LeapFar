@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>LeapFar v2 Settings &amp; Colleague Directory</title>
+  <style>
+    body {
+      margin: 0; padding: 12px; width: 325px; background: #070b14; color: #f8fafc;
+      font-family: "Inter", "Segoe UI", system-ui, sans-serif; font-size: 12px;
+    }
+    .hdr {
+      padding: 9px 11px; border-radius: 9px; margin-bottom: 10px;
+      background: linear-gradient(135deg, #16a34a 0%, #0f766e 100%); font-weight: 800;
+    }
+    .mode-pill { font-size: 10.5px; opacity: 0.95; margin-top: 3px; font-weight: 600; }
+    .sec-title { font-size: 11px; font-weight: 800; color: #4ade80; text-transform: uppercase; margin: 11px 0 5px; }
+    label { display: block; font-size: 11px; color: #cbd5e1; margin: 6px 0 3px; font-weight: 600; }
+    select, input, textarea {
+      width: 100%; box-sizing: border-box; background: #111827; color: #f8fafc;
+      border: 1px solid #263449; border-radius: 6px; padding: 6px 8px; font-size: 11.5px;
+    }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .btn {
+      width: 100%; margin-top: 7px; padding: 7px 10px; border: none; border-radius: 7px;
+      font-weight: 700; font-size: 11.5px; cursor: pointer;
+    }
+    .btn-dash { background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%); color: #052e16; font-weight: 800; }
+    .btn-side { background: #0f172a; color: #4ade80; border: 1px solid #22c55e; }
+    .btn-save { background: #1e293b; color: #f8fafc; border: 1px solid #334155; }
+    .dir-list { max-height: 95px; overflow-y: auto; margin-top: 6px; border: 1px solid #1e293b; border-radius: 6px; padding: 4px; }
+    .dir-row { display: flex; justify-content: space-between; align-items: center; padding: 3px 5px; font-size: 11px; border-bottom: 1px solid #172033; }
+    .mini-del { background: #7f1d1d; color: #fecaca; border: none; border-radius: 4px; padding: 2px 6px; cursor: pointer; font-size: 10px; }
+    .saved-note { margin-top: 6px; font-size: 11px; color: #4ade80; min-height: 15px; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div>LeapFar Private Work-PC Suite v2</div>
+    <div id="popup-mode" class="mode-pill">Standalone Local Mode</div>
+  </div>
+
+  <div class="row2">
+    <button id="btn-open-panel" class="btn btn-side" type="button">🧠 Side Panel</button>
+    <button id="btn-open-dashboard" class="btn btn-dash" type="button">📊 Dashboard</button>
+  </div>
+
+  <div class="sec-title">1. Identity &amp; TAT Windows</div>
+  <label for="my-bda-input">My CRM Owner Name</label>
+  <input id="my-bda-input" type="text" placeholder="Exact SuperLeap Owner Name" />
+
+  <div class="row2">
+    <div>
+      <label for="fu1-hrs">Follow-up 1 (hrs)</label>
+      <input id="fu1-hrs" type="number" min="1" value="168" />
+    </div>
+    <div>
+      <label for="other-hrs">Other Stages (hrs)</label>
+      <input id="other-hrs" type="number" min="1" value="24" />
+    </div>
+  </div>
+
+  <label for="tat-preset">TAT Mode</label>
+  <select id="tat-preset">
+    <option value="AUTO">Auto by Stage (Follow-up 1 vs Other)</option>
+    <option value="24">Fixed 24 Hours</option>
+    <option value="168">Fixed 168 Hours (7 Days)</option>
+  </select>
+
+  <label for="wa-tpl-input">WhatsApp Peer Request Template</label>
+  <textarea id="wa-tpl-input" rows="2"></textarea>
+
+  <button id="btn-save-cfg" class="btn btn-save" type="button">Save TAT &amp; Identity Settings</button>
+
+  <div class="sec-title">2. Local Colleague Directory (WA)</div>
+  <div class="row2">
+    <input id="col-name" type="text" placeholder="Colleague CRM Name" />
+    <input id="col-phone" type="tel" placeholder="10-digit WA #" />
+  </div>
+  <button id="btn-add-col" class="btn btn-save" type="button">+ Add / Update Colleague</button>
+  <div id="col-list" class="dir-list"></div>
+  <div class="row2">
+    <button id="btn-exp-col" class="btn btn-save" type="button">⬇ Export .json</button>
+    <button id="btn-imp-col" class="btn btn-save" type="button">⬆ Import .json</button>
+  </div>
+  <input id="file-imp-col" type="file" accept=".json" style="display:none;" />
+
+  <div class="sec-title">3. Monthly Cohort Weights (Offline)</div>
+  <button id="btn-imp-weights" class="btn btn-side" type="button">📈 Import Monthly Weights (.json)</button>
+  <input id="file-imp-weights" type="file" accept=".json" style="display:none;" />
+
+  <div class="sec-title">4. Home ↔ Work PC Setup Transfer (2s)</div>
+  <div class="row2">
+    <button id="btn-export-setup" class="btn btn-dash" type="button" data-testid="popup-export-setup">⬇ Export Setup (.json)</button>
+    <button id="btn-import-setup" class="btn btn-side" type="button" data-testid="popup-import-setup">⬆ Import Setup (.json)</button>
+  </div>
+  <input id="file-import-setup" type="file" accept=".json" style="display:none;" />
+
+  <div id="saved-msg" class="saved-note" data-testid="popup-saved-msg"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

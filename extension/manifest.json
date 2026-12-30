@@ -1,0 +1,107 @@
+{
+  "manifest_version": 3,
+  "name": "LeapFar CRM Companion (Standalone Co-Pilot)",
+  "version": "2.2.0",
+  "description": "Standalone SuperLeap <-> Dora Switcher (Alt+O), Live TAT Pill (Alt+T), Follow-Up Alarms, Scratchpad (Alt+N), and Keyboard Disposition Bar (Alt+D).",
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "sidePanel",
+    "tabs",
+    "activeTab",
+    "alarms",
+    "notifications"
+  ],
+  "host_permissions": [
+    "https://guvi.superleap.com/*",
+    "https://zen-dora.guvilabs.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "LeapFar Settings, Colleague Directory & Side Panel",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png"
+    }
+  },
+  "commands": {
+    "toggle-tat-timer": {
+      "suggested_key": {
+        "default": "Alt+T"
+      },
+      "description": "Open TAT & Follow-Up Timer Presets"
+    },
+    "open-disposition-bar": {
+      "suggested_key": {
+        "default": "Alt+D"
+      },
+      "description": "Open Zero-Mouse Disposition Command Bar"
+    },
+    "open-scratchpad": {
+      "suggested_key": {
+        "default": "Alt+N"
+      },
+      "description": "Toggle Lead Call Scratchpad"
+    },
+    "switch-portal": {
+      "suggested_key": {
+        "default": "Alt+O"
+      },
+      "description": "Switch between SuperLeap and Dora for current lead"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://guvi.superleap.com/*",
+        "https://app.superleap.com/*"
+      ],
+      "js": [
+        "net_interceptor.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://guvi.superleap.com/*",
+        "https://app.superleap.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://zen-dora.guvilabs.com/*"
+      ],
+      "js": [
+        "dora_content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "selectors.json"
+      ],
+      "matches": [
+        "https://guvi.superleap.com/*",
+        "https://app.superleap.com/*",
+        "https://zen-dora.guvilabs.com/*"
+      ]
+    }
+  ]
+}
